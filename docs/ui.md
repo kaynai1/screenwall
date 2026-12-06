@@ -21,7 +21,7 @@
 ```text
 登录 / 注册
 └─ 应用外壳
-   ├─ 侧栏：工作台（屏幕墙、群控、文件传输）/ 管理（设备、审计、设置）
+   ├─ 侧栏：工作台（远程协助、屏幕墙、群控、文件传输）/ 管理（设备、审计、服务器管理、手柄、设置）
    ├─ 顶栏：页面标题、连接状态、通知、账号
    └─ 内容区
       ├─ 屏幕墙：设备预览卡片、搜索筛选、多选、添加设备
@@ -30,6 +30,7 @@
       ├─ 文件传输：目标设备、拖拽区、传输队列、历史记录
       ├─ 设备管理：统计、设备列表、重命名/删除、允许控制
       ├─ 审计：会话概览、按设备过滤、搜索、分页
+      ├─ 手柄：设备诊断、实时按键/摇杆、按手柄保存的映射修正
       └─ 设置：账号、连接（含托盘与诊断）、安全、关于
 ```
 
@@ -51,6 +52,7 @@
 | `ui/src/pages/FilesPage.tsx` | 文件传输 |
 | `ui/src/pages/DevicesPage.tsx` | 设备管理 |
 | `ui/src/pages/AuditPage.tsx` | 会话审计（`ui/src/audit.ts` 封装命令与格式化） |
+| `ui/src/pages/GamepadPage.tsx` | 手柄诊断与映射（`get_pad_diagnostics` / `set_pad_mapping`） |
 | `ui/src/pages/SettingsPage.tsx` | 设置（诊断卡片见 `components/DiagnosticsCard.tsx`） |
 
 ## 浏览器演示模式

@@ -1,6 +1,7 @@
 import type { ComponentType } from "react";
 import {
   FolderSync,
+  Gamepad2,
   History,
   LayoutGrid,
   Link2,
@@ -45,6 +46,7 @@ export const NAV_SECTIONS: { label: string; items: NavItem[] }[] = [
       { key: "audit", label: "审计", icon: History },
       { key: "server", label: "服务器管理", icon: Server },
       { key: "feedback", label: "建议与 BUG", icon: BugIcon },
+      { key: "gamepad", label: "手柄", icon: Gamepad2 },
       { key: "settings", label: "设置", icon: Settings2 },
     ],
   },
@@ -59,6 +61,6 @@ export const PAGE_META: Record<PageKey, { title: string; sub: string }> = {
   audit: { title: "会话审计", sub: "谁在什么时候连过哪台设备" },
   server: { title: "服务器管理", sub: "通过 SSH 管理 Linux 主机" },
   feedback: { title: "建议与 BUG", sub: "反馈保存在当前服务器，管理员可见" },
-  settings: { title: "设置", sub: "账号、安全与使用偏好" },
+  gamepad: { title: "手柄", sub: "设备诊断、实时输入与映射修正" },  settings: { title: "设置", sub: "账号、安全与使用偏好" },
   control: { title: "远程控制", sub: "低延迟画面与键鼠直通" },
 };

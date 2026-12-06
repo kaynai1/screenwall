@@ -779,6 +779,159 @@ export async function getPadBattery(): Promise<PadBattery | null> {
   return mockPadBattery;
 }
 
+/** 单只手柄的映射修正；对应 Rust 端 `PadMapping`。 */
+export type PadMapping = {
+  swapAb: boolean;
+  swapXy: boolean;
+  invertLeftX: boolean;
+  invertLeftY: boolean;
+  invertRightX: boolean;
+  invertRightY: boolean;
+};
+
+export const DEFAULT_PAD_MAPPING: PadMapping = {
+  swapAb: false,
+  swapXy: false,
+  invertLeftX: false,
+  invertLeftY: false,
+  invertRightX: false,
+  invertRightY: false,
+};
+
+/** 手柄诊断页的一只手柄：设备信息 + 原始状态 + 映射后实际发送的状态。 */
+export type PadDiagnostics = {
+  slot: number;
+  /** 映射库给出的名字（有 SDL 映射时优先），没有则回退系统名。 */
+  name: string;
+  /** 操作系统上报的原始设备名。 */
+  osName: string;
+  /** SDL 映射条目名；驱动自带布局时为 null。 */
+  mapName: string | null;
+  mappingSource: "sdl" | "driver" | "none";
+  uuid: string;
+  vendorId: number | null;
+  productId: number | null;
+  ffSupported: boolean;
+  power: PadBattery["status"];
+  level: number | null;
+  buttons: number;
+  axes: [number, number, number, number];
+  triggers: [number, number];
+  mappedButtons: number;
+  mappedAxes: [number, number, number, number];
+  mapping: PadMapping;
+};
+
+/**
+ * 诊断页轮询当前手柄快照。桌面端每 100ms 更新一次，页面隐藏时不要轮询。
+ * 浏览器演示模式给两只有动作的假手柄，方便看界面。
+ */
+export async function getPadDiagnostics(): Promise<PadDiagnostics[]> {
+  if (isTauri) return invoke<PadDiagnostics[]>("get_pad_diagnostics");
+  await delay(40);
+  return mockDiagnostics();
+}
+
+export async function setPadMapping(
+  slot: number,
+  mapping: PadMapping,
+): Promise<PadMapping> {
+  if (isTauri) return invoke<PadMapping>("set_pad_mapping", { slot, mapping });
+  mockMappings[slot] = { ...mapping };
+  return { ...mapping };
+}
+
+const mockMappings: PadMapping[] = [
+  { ...DEFAULT_PAD_MAPPING },
+  { ...DEFAULT_PAD_MAPPING },
+];
+const mockStart = Date.now();
+
+function mockApply(
+  buttons: number,
+  axes: [number, number, number, number],
+  mapping: PadMapping,
+): { buttons: number; axes: [number, number, number, number] } {
+  const swap = (bits: number, a: number, b: number) =>
+    ((bits & a) !== 0) === ((bits & b) !== 0) ? bits : bits ^ (a | b);
+  let nextButtons = buttons;
+  if (mapping.swapAb) nextButtons = swap(nextButtons, 0x1000, 0x2000);
+  if (mapping.swapXy) nextButtons = swap(nextButtons, 0x4000, 0x8000);
+  const nextAxes = [...axes] as [number, number, number, number];
+  if (mapping.invertLeftX) nextAxes[0] = -nextAxes[0];
+  if (mapping.invertLeftY) nextAxes[1] = -nextAxes[1];
+  if (mapping.invertRightX) nextAxes[2] = -nextAxes[2];
+  if (mapping.invertRightY) nextAxes[3] = -nextAxes[3];
+  return { buttons: nextButtons, axes: nextAxes };
+}
+
+function mockDiagnostics(): PadDiagnostics[] {
+  const t = (Date.now() - mockStart) / 1000;
+  const raw: Array<{
+    name: string;
+    osName: string;
+    mapName: string | null;
+    mappingSource: "sdl" | "driver";
+    uuid: string;
+    vendorId: number | null;
+    productId: number | null;
+    ffSupported: boolean;
+    power: PadBattery["status"];
+    level: number | null;
+    buttons: number;
+    axes: [number, number, number, number];
+    triggers: [number, number];
+  }> = [
+    {
+      name: "Xbox Wireless Controller",
+      osName: "Xbox 无线控制器",
+      mapName: null,
+      mappingSource: "driver",
+      uuid: "5E4D0B13000000000000000000000000",
+      vendorId: 0x045e,
+      productId: 0x0b13,
+      ffSupported: true,
+      power: "discharging",
+      level: 78,
+      buttons: 0x1000 | (t % 2 < 1 ? 0x0004 : 0),
+      axes: [
+        Math.round(Math.sin(t) * 30000),
+        Math.round(Math.cos(t) * 30000),
+        0,
+        0,
+      ],
+      triggers: [Math.round(((Math.sin(t * 1.7) + 1) / 2) * 255), 0],
+    },
+    {
+      name: "Pro Controller",
+      osName: "Nintendo Switch Pro Controller",
+      mapName: "Nintendo Switch Pro Controller",
+      mappingSource: "sdl",
+      uuid: "7E0D0000000000000000000000000000",
+      vendorId: 0x057e,
+      productId: 0x2009,
+      ffSupported: false,
+      power: "wired",
+      level: null,
+      buttons: 0x2000 | (t % 1.5 < 0.75 ? 0x8000 : 0),
+      axes: [0, 0, 0, Math.round(Math.sin(t * 0.9) * 24000)],
+      triggers: [0, Math.round(((Math.cos(t * 1.3) + 1) / 2) * 255)],
+    },
+  ];
+  return raw.map((pad, slot) => {
+    const mapping = mockMappings[slot] ?? { ...DEFAULT_PAD_MAPPING };
+    const mapped = mockApply(pad.buttons, pad.axes, mapping);
+    return {
+      ...pad,
+      slot,
+      buttons: pad.buttons,
+      mappedButtons: mapped.buttons,
+      mappedAxes: mapped.axes,
+      mapping,
+    };
+  });
+}
+
 export function subscribePadBattery(
   handler: (battery: PadBattery | null) => void,
 ): () => void {

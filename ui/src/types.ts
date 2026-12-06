@@ -75,6 +75,7 @@ export type PageKey =
   | "settings"
   | "server"
   | "feedback"
+  | "gamepad"
   | "control";
 
 export type ToastTone = "info" | "success" | "error";

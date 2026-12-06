@@ -142,6 +142,12 @@ struct ClientConfig {
     /// 只是每次重启映射都会变。
     #[serde(default)]
     punch_port: u16,
+    /// 每只手柄的按键/摇杆映射修正，按 gilrs 枚举顺序对应 0..MAX_PADS。
+    ///
+    /// 杂牌手柄、Switch / PS 手柄的按键标签常与 Xbox 布局对不上，
+    /// 这里允许交换 A/B、X/Y 和反转摇杆，改完立即作用于后续发送。
+    #[serde(default)]
+    pad_mapping: [PadMapping; MAX_PADS],
 }
 
 fn default_direct_port() -> u16 {
@@ -182,6 +188,7 @@ impl Default for ClientConfig {
             local_mode: false,
             punch_through: true,
             punch_port: 0,
+            pad_mapping: [PadMapping::default(); MAX_PADS],
         }
     }
 }
@@ -779,6 +786,10 @@ struct Shared {
     pad_battery: StdMutex<Option<PadBattery>>,
     /// 被控端游戏回传的震动强度（每只手柄的左/右马达 0–255），由接收循环写入。
     pad_rumble: StdMutex<[[u8; 2]; MAX_PADS]>,
+    /// 每只手柄的映射修正，运行中改立即作用于下一个采样。
+    pad_mapping: StdMutex<[PadMapping; MAX_PADS]>,
+    /// 手柄诊断页的快照：原始状态、映射后状态、设备信息。
+    pad_diag: StdMutex<Vec<PadDiagnostics>>,
     /// 屏幕墙缩略图会话。
     wall: StdMutex<wall::Hub>,
     /// 群控广播会话。
@@ -3682,11 +3693,44 @@ async fn gamepad_loop(app: AppHandle, shared: Arc<Shared>) {
     let mut ff: [Option<gilrs::ff::Effect>; MAX_PADS] = std::array::from_fn(|_| None);
     let mut ff_state = [[0u8; 2]; MAX_PADS];
     let mut ff_at = [Instant::now(); MAX_PADS];
+    // 诊断快照 10 Hz 更新就够了，没必要每 16ms 重新拼一遍字符串。
+    let mut diag_at = Instant::now();
 
     loop {
         ticker.tick().await;
         // 事件只是用来刷新 gilrs 内部缓存状态，具体数值从 gamepad 上读。
         while gilrs.next_event().is_some() {}
+
+        // 诊断页与远程会话无关：没建立会话、对端不支持手柄时也要能看到输入。
+        let mappings = *shared.pad_mapping.lock().unwrap();
+        let pads: Vec<gilrs::GamepadId> = gilrs
+            .gamepads()
+            .filter(|(_, pad)| pad.is_connected())
+            .map(|(id, _)| id)
+            .take(MAX_PADS)
+            .collect();
+        let raw_states: Vec<PadState> = pads
+            .iter()
+            .map(|id| sample_pad(&gilrs.gamepad(*id)))
+            .collect();
+        if diag_at.elapsed() >= Duration::from_millis(100) {
+            diag_at = Instant::now();
+            let list = pads
+                .iter()
+                .enumerate()
+                .map(|(slot, id)| {
+                    let gamepad = gilrs.gamepad(*id);
+                    pad_diagnostics(
+                        slot,
+                        &gamepad,
+                        raw_states[slot],
+                        apply_pad_mapping(raw_states[slot], mappings[slot]),
+                        mappings[slot],
+                    )
+                })
+                .collect();
+            *shared.pad_diag.lock().unwrap() = list;
+        }
 
         let control = shared.control.read().await.clone();
         let Some(control) = control else {
@@ -3715,15 +3759,9 @@ async fn gamepad_loop(app: AppHandle, shared: Arc<Shared>) {
         }
 
         // 当前连着的物理手柄，按 gilrs 枚举顺序分配到 0..MAX_PADS。
-        let pads: Vec<gilrs::GamepadId> = gilrs
-            .gamepads()
-            .filter(|(_, pad)| pad.is_connected())
-            .map(|(id, _)| id)
-            .take(MAX_PADS)
-            .collect();
         let mut events = Vec::new();
-        for (slot, id) in pads.iter().enumerate() {
-            let state = sample_pad(&gilrs.gamepad(*id));
+        for (slot, raw) in raw_states.iter().enumerate() {
+            let state = apply_pad_mapping(*raw, mappings[slot]);
             if last_sent[slot] != Some(state) {
                 last_sent[slot] = Some(state);
                 events.push(InputEvent::Pad {
@@ -3882,6 +3920,128 @@ impl Default for PadState {
             axes: [0; 4],
             triggers: [0; 2],
         }
+    }
+}
+
+/// 单只手柄的映射修正。
+///
+/// 只覆盖最常见的两类问题：按键标签与 Xbox 布局相反（Switch / 部分 PS、
+/// 杂牌手柄），以及某些驱动把摇杆方向报反。改完立即作用于下一次采样，
+/// 诊断页能当场看到「原始 → 发送」的差异。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct PadMapping {
+    swap_ab: bool,
+    swap_xy: bool,
+    invert_left_x: bool,
+    invert_left_y: bool,
+    invert_right_x: bool,
+    invert_right_y: bool,
+}
+
+/// 交换两个按键位：两个都按或都不按时原样返回。
+fn swap_pad_bits(bits: u16, a: u16, b: u16) -> u16 {
+    if (bits & a != 0) == (bits & b != 0) {
+        bits
+    } else {
+        bits ^ (a | b)
+    }
+}
+
+/// 把映射修正套到一帧手柄状态上。扳机是模拟量，不受按键/摇杆映射影响。
+fn apply_pad_mapping(state: PadState, mapping: PadMapping) -> PadState {
+    use screenwall_proto::messages::pad;
+
+    let mut buttons = state.buttons;
+    if mapping.swap_ab {
+        buttons = swap_pad_bits(buttons, pad::A, pad::B);
+    }
+    if mapping.swap_xy {
+        buttons = swap_pad_bits(buttons, pad::X, pad::Y);
+    }
+    let mut axes = state.axes;
+    if mapping.invert_left_x {
+        axes[0] = axes[0].saturating_neg();
+    }
+    if mapping.invert_left_y {
+        axes[1] = axes[1].saturating_neg();
+    }
+    if mapping.invert_right_x {
+        axes[2] = axes[2].saturating_neg();
+    }
+    if mapping.invert_right_y {
+        axes[3] = axes[3].saturating_neg();
+    }
+    PadState {
+        buttons,
+        axes,
+        triggers: state.triggers,
+    }
+}
+
+/// 诊断页的一只手柄：设备信息 + 原始状态 + 映射后实际发送的状态。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PadDiagnostics {
+    slot: u8,
+    /// 映射库给出的名字（有 SDL 映射时优先），没有则回退系统名。
+    name: String,
+    /// 操作系统上报的原始设备名，用来区分同名手柄。
+    os_name: String,
+    /// SDL 映射条目名；驱动自带布局时为 `None`。
+    map_name: Option<String>,
+    /// `sdl` / `driver` / `none`。
+    mapping_source: String,
+    uuid: String,
+    vendor_id: Option<u16>,
+    product_id: Option<u16>,
+    ff_supported: bool,
+    /// `wired` / `charging` / `discharging` / `charged` / `unknown`
+    power: String,
+    level: Option<u8>,
+    buttons: u16,
+    axes: [i16; 4],
+    triggers: [u8; 2],
+    mapped_buttons: u16,
+    mapped_axes: [i16; 4],
+    mapping: PadMapping,
+}
+
+fn pad_diagnostics(
+    slot: usize,
+    gamepad: &gilrs::Gamepad<'_>,
+    raw: PadState,
+    mapped: PadState,
+    mapping: PadMapping,
+) -> PadDiagnostics {
+    let battery = sample_battery(gamepad);
+    let mapping_source = match gamepad.mapping_source() {
+        gilrs::MappingSource::SdlMappings => "sdl",
+        gilrs::MappingSource::Driver => "driver",
+        gilrs::MappingSource::None => "none",
+    };
+    PadDiagnostics {
+        slot: slot as u8,
+        name: gamepad.name().to_string(),
+        os_name: gamepad.os_name().to_string(),
+        map_name: gamepad.map_name().map(str::to_string),
+        mapping_source: mapping_source.to_string(),
+        uuid: gamepad
+            .uuid()
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect(),
+        vendor_id: gamepad.vendor_id(),
+        product_id: gamepad.product_id(),
+        ff_supported: gamepad.is_ff_supported(),
+        power: battery.status,
+        level: battery.level,
+        buttons: raw.buttons,
+        axes: raw.axes,
+        triggers: raw.triggers,
+        mapped_buttons: mapped.buttons,
+        mapped_axes: mapped.axes,
+        mapping,
     }
 }
 
@@ -4405,6 +4565,36 @@ async fn get_auto_quality(shared: State<'_, Arc<Shared>>) -> Result<bool, String
 #[tauri::command]
 async fn get_pad_battery(shared: State<'_, Arc<Shared>>) -> Result<Option<PadBattery>, String> {
     Ok(shared.pad_battery.lock().unwrap().clone())
+}
+
+/// 手柄诊断页轮询的快照：当前连着的每只手柄及其原始/映射后状态。
+#[tauri::command]
+async fn get_pad_diagnostics(
+    shared: State<'_, Arc<Shared>>,
+) -> Result<Vec<PadDiagnostics>, String> {
+    Ok(shared.pad_diag.lock().unwrap().clone())
+}
+
+/// 保存某只手柄的映射修正。改完立即生效，不必重连会话。
+#[tauri::command]
+async fn set_pad_mapping(
+    shared: State<'_, Arc<Shared>>,
+    slot: u8,
+    mapping: PadMapping,
+) -> Result<PadMapping, String> {
+    let index = usize::from(slot).min(MAX_PADS - 1);
+    {
+        let mut config = shared.config.write().await;
+        if config.pad_mapping[index] != mapping {
+            config.pad_mapping[index] = mapping;
+            config
+                .save()
+                .map_err(|error| format!("保存设置失败: {error}"))?;
+        }
+    }
+    shared.pad_mapping.lock().unwrap()[index] = mapping;
+    tracing::info!(pad = index, ?mapping, "手柄映射已更新");
+    Ok(mapping)
 }
 
 /// 本机作为被控端时，用户对「请求控制」弹窗的答复。
@@ -5229,6 +5419,50 @@ fn reconnect_allowed(control: &ControlSession, wanted: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pad_mapping_swaps_and_inverts() {
+        use screenwall_proto::messages::pad;
+
+        let state = PadState {
+            buttons: pad::A | pad::X,
+            axes: [100, -200, 300, -400],
+            triggers: [7, 9],
+        };
+        let mapping = PadMapping {
+            swap_ab: true,
+            swap_xy: true,
+            invert_left_x: true,
+            invert_left_y: true,
+            invert_right_x: true,
+            invert_right_y: true,
+        };
+        let mapped = apply_pad_mapping(state, mapping);
+        assert_eq!(mapped.buttons, pad::B | pad::Y);
+        assert_eq!(mapped.axes, [-100, 200, -300, 400]);
+        // 扳机是模拟量，不参与按键/摇杆映射。
+        assert_eq!(mapped.triggers, [7, 9]);
+    }
+
+    #[test]
+    fn pad_mapping_keeps_state_when_both_bits_match() {
+        use screenwall_proto::messages::pad;
+
+        // 两只键同时按下（或都没按）时交换没有意义，原样返回。
+        let both = PadState {
+            buttons: pad::A | pad::B,
+            ..Default::default()
+        };
+        let mapping = PadMapping {
+            swap_ab: true,
+            ..Default::default()
+        };
+        assert_eq!(apply_pad_mapping(both, mapping).buttons, pad::A | pad::B);
+        assert_eq!(
+            apply_pad_mapping(PadState::default(), mapping).buttons,
+            PadState::default().buttons
+        );
+    }
 
     #[test]
     fn adaptive_walks_quality_before_touching_resolution() {
@@ -6612,6 +6846,7 @@ fn main() {
     let remember_authorized = config.remember_authorized;
     let ui_zoom = config.ui_zoom;
     let clipboard_on = config.clipboard_sync;
+    let pad_mapping = config.pad_mapping;
     // 本机模式重启后直接进工作台，不需要再点一次「不用服务器」。
     let boot_local_devices = if config.local_mode {
         local_devices(&config)
@@ -6654,6 +6889,8 @@ fn main() {
         clipboard_on: AtomicBool::new(clipboard_on),
         pad_battery: StdMutex::new(None),
         pad_rumble: StdMutex::new([[0, 0]; MAX_PADS]),
+        pad_mapping: StdMutex::new(pad_mapping),
+        pad_diag: StdMutex::new(Vec::new()),
         wall: StdMutex::new(wall::Hub::default()),
         group: StdMutex::new(group::Hub::default()),
         next_group: AtomicU64::new(0),
@@ -6784,6 +7021,8 @@ fn main() {
             set_auto_quality,
             get_auto_quality,
             get_pad_battery,
+            get_pad_diagnostics,
+            set_pad_mapping,
             get_connection_quality,
             get_control_info,
             get_clipboard_sync,

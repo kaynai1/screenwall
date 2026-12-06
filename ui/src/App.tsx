@@ -35,6 +35,7 @@ import ControlPage from "./pages/ControlPage";
 import DevicesPage from "./pages/DevicesPage";
 import FeedbackPage from "./pages/FeedbackPage";
 import FilesPage from "./pages/FilesPage";
+import GamepadPage from "./pages/GamepadPage";
 import GroupPage from "./pages/GroupPage";
 import LoginPage from "./pages/LoginPage";
 import ServerPage from "./pages/ServerPage";
@@ -658,6 +659,8 @@ export default function App() {
         return <ServerPage active={active} />;
       case "feedback":
         return <FeedbackPage {...common} active={active} />;
+      case "gamepad":
+        return <GamepadPage {...common} active={active} />;
       case "settings":
         return (
           <SettingsPage

@@ -1,0 +1,348 @@
+/* 手柄诊断页 —— 设备信息、实时输入与按手柄独立的映射修正 */
+
+.pad-page {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  width: 100%;
+  max-width: 880px;
+  min-width: 0;
+}
+
+.pad-page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.pad-page-head h2 {
+  margin: 0 0 5px;
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.pad-page-head p {
+  max-width: 600px;
+  margin: 0;
+  color: var(--text-3);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.pad-count {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--bg-soft);
+  color: var(--text-2);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.pad-error {
+  margin: 0;
+}
+
+.pad-loading {
+  padding: 48px 0;
+  color: var(--text-3);
+  font-size: 13px;
+  text-align: center;
+}
+
+.pad-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 18px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  background: var(--card);
+}
+
+.pad-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.pad-slot {
+  flex: none;
+  margin-top: 2px;
+  padding: 3px 9px;
+  border-radius: var(--r-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.pad-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.pad-title h3 {
+  overflow: hidden;
+  margin: 0;
+  color: var(--text);
+  font-size: 14.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pad-title p {
+  overflow: hidden;
+  margin: 2px 0 0;
+  color: var(--text-3);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pad-uuid {
+  flex: none;
+  max-width: 220px;
+  overflow: hidden;
+  color: var(--text-mute);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pad-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+
+.pad-meta-spacer {
+  flex: 1;
+}
+
+.pad-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.pad-block-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.pad-block-head h4 {
+  flex: none;
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.pad-block-head > span {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pad-reset {
+  flex: none;
+  height: 24px;
+  margin-left: auto;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+/* 按键：实心蓝 = 正在发送；虚线琥珀 = 原始按下但被映射改掉 */
+.pad-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pad-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-soft);
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 600;
+  transition:
+    background-color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.pad-btn.is-wide {
+  min-width: 64px;
+}
+
+.pad-btn.is-sent {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.pad-btn.is-raw {
+  border-color: var(--amber);
+  border-style: dashed;
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+/* 摇杆与扳机 */
+.pad-axes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 22px;
+}
+
+.pad-axis {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pad-axis-label {
+  flex: none;
+  width: 60px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.pad-axis-track {
+  position: relative;
+  flex: 1;
+  height: 8px;
+  border-radius: var(--r-pill);
+  background: var(--fill-1);
+}
+
+.pad-axis-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  transition:
+    left 60ms linear,
+    width 60ms linear;
+}
+
+.pad-axis-value {
+  display: flex;
+  flex: none;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 104px;
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pad-axis-value s {
+  color: var(--text-mute);
+  text-decoration: none;
+}
+
+.pad-axis-value b {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* 映射开关 */
+.pad-mapping-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pad-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--bg-soft);
+  color: var(--text-2);
+  font-size: 12.5px;
+  text-align: left;
+  transition:
+    background-color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.pad-toggle i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--fill-3);
+  transition: background-color var(--dur-fast) var(--ease);
+}
+
+.pad-toggle:hover {
+  border-color: var(--line-hover);
+  background: var(--hover);
+}
+
+.pad-toggle.is-on {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.pad-toggle.is-on i {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft-strong);
+}
+
+.pad-toggle:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@media (max-width: 760px) {
+  .pad-mapping-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .pad-axes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pad-uuid {
+    display: none;
+  }
+}
