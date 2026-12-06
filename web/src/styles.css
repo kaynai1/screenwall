@@ -603,17 +603,123 @@ textarea {
   white-space: nowrap;
 }
 
+/* 悬浮工具条：只有这一小块接收指针事件，不再用整条渐变遮住远端底部。
+   位置可拖动、可收成一个圆钮，状态存在 localStorage。 */
 .control-dock {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 5;
+  left: 50%;
+  bottom: calc(10px + env(safe-area-inset-bottom));
+  z-index: 6;
   display: flex;
-  justify-content: space-around;
-  gap: 4px;
-  padding: 10px 8px calc(8px + env(safe-area-inset-bottom));
-  background: linear-gradient(to top, rgba(0, 0, 0, 0.78), transparent);
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border-radius: 999px;
+  background: rgba(28, 28, 30, 0.86);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+  transform: translateX(-50%);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.control-dock.is-collapsed {
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.dock-grip,
+.dock-collapse {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 40px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(235, 235, 245, 0.55);
+  cursor: grab;
+  touch-action: none;
+}
+
+.dock-grip:active {
+  cursor: grabbing;
+}
+
+.dock-collapse {
+  width: 26px;
+  cursor: pointer;
+}
+
+.dock-collapse:active {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.dock-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 46px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(28, 28, 30, 0.86);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.4);
+  color: rgba(235, 235, 245, 0.85);
+  cursor: pointer;
+  touch-action: none;
+}
+
+.clipboard-sheet {
+  position: absolute;
+  left: 50%;
+  bottom: calc(72px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 8;
+  width: min(92vw, 420px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border-radius: 18px;
+  background: rgba(28, 28, 30, 0.96);
+  color: #fff;
+  font-size: 13px;
+  backdrop-filter: blur(18px);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+}
+
+.clipboard-input {
+  min-height: 84px;
+  max-height: 180px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font-size: 16px;
+  resize: vertical;
+  outline: none;
+}
+
+.clipboard-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.clipboard-actions .ghost-btn {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
 }
 
 .dock-btn {
@@ -860,8 +966,7 @@ textarea {
 
 @media (min-width: 900px) {
   .control-dock {
-    justify-content: center;
-    gap: 18px;
+    gap: 4px;
   }
 }
 

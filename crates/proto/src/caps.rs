@@ -53,6 +53,11 @@ pub const CLIPBOARD_IMAGE: &str = "clipboard.image";
 pub const INPUT_SAS: &str = "input.sas";
 /// 被控端会主动上报 UIPI 输入拦截状态（`input.status`）。
 pub const INPUT_UIPI: &str = "input.uipi";
+/// 手柄输入（`InputEvent::Pad`）。
+///
+/// 被控端只有在 ViGEmBus 驱动可用时才会声明；主控端据此决定是否把手柄
+/// 状态发给它。
+pub const INPUT_GAMEPAD: &str = "input.gamepad";
 /// 远程重启/关机。
 pub const POWER: &str = "power";
 /// 远程开机（Wake-on-LAN）。
@@ -112,6 +117,7 @@ pub const CURRENT: &[&str] = &[
     CLIPBOARD_IMAGE,
     INPUT_SAS,
     INPUT_UIPI,
+    INPUT_GAMEPAD,
     POWER,
     WOL,
     WALL,
@@ -185,6 +191,12 @@ impl Capabilities {
     /// 数量。
     pub fn len(&self) -> usize {
         self.items.len()
+    }
+
+    /// 去掉一项能力（本机运行环境不满足时用，例如没装 ViGEmBus 的被控端）。
+    pub fn without(mut self, cap: &str) -> Capabilities {
+        self.items.retain(|item| item != cap);
+        self
     }
 
     /// 双方能力交集：这次会话里真正可用的能力。

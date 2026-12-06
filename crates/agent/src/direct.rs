@@ -14,7 +14,7 @@ use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use screenwall_proto::cloud::TUNNEL_MAX_PAYLOAD;
 use screenwall_proto::{
-    codes, Capabilities, DisplayList, Limits, Message, PeerInfo, Welcome, PROTO_VERSION,
+    codes, DisplayList, Limits, Message, PeerInfo, Welcome, PROTO_VERSION,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -465,7 +465,10 @@ where
     });
 
     // 对端没声明 caps 时按 v1 基线处理；Welcome 只回双方交集，和中转入口一致。
-    let agreed = Capabilities::with_peer_and(hello.caps.clone(), crate::h264::capabilities());
+    let agreed = crate::gamepad::restrict(Capabilities::with_peer_and(
+        hello.caps.clone(),
+        crate::h264::capabilities(),
+    ));
     tracing::info!(
         client = %hello.client.name,
         caps = %agreed,

@@ -409,6 +409,7 @@ pub fn inject(events: &[InputEvent], region: Option<MonitorRect>) -> Option<Uipi
 
 /// 释放本模块当前按下的全部鼠标键和键盘键，并清空跟踪状态。
 pub fn release_all() {
+    crate::gamepad::release();
     let mut state = pressed();
     let _ = release_locked(&mut state);
 }
@@ -509,7 +510,18 @@ fn apply(
                 tally.record(send_all(&inputs));
             }
         }
+        InputEvent::Pad {
+            buttons,
+            axes,
+            triggers,
+        } => {
+            // 手柄走 ViGEmBus，不进 SendInput，也不影响 UIPI 统计。
+            if let Err(error) = crate::gamepad::update(*buttons, *axes, *triggers) {
+                tracing::debug!(%error, "手柄状态注入失败");
+            }
+        }
         InputEvent::ReleaseAll => {
+            crate::gamepad::release();
             if let Some(result) = release_locked(state) {
                 tally.record(result);
             }

@@ -1,8 +1,11 @@
 import {
+  ChevronDown,
   ChevronLeft,
+  ChevronUp,
   Clipboard,
   Download,
   Gauge,
+  GripVertical,
   Keyboard,
   Loader2,
   Maximize,
@@ -27,8 +30,10 @@ import { RemoteFiles } from "../download";
 import { describeCode } from "../errors";
 import { uploadFiles } from "../files";
 import {
+  firstGamepad,
   InputBatcher,
   pointToNormalized,
+  readGamepad,
   SCAN_CODES,
   wheelNotches,
 } from "../input";
@@ -250,6 +255,47 @@ function saveOptions(options: StreamOptions): void {
   }
 }
 
+/** 悬浮工具条的位置与收起状态：位置是相对视口的左上角。 */
+const DOCK_KEY = "screenwall.web.dock";
+type DockPosition = { x: number; y: number };
+type DockState = { position: DockPosition | null; collapsed: boolean };
+
+function readDock(): DockState {
+  try {
+    const raw = localStorage.getItem(DOCK_KEY);
+    if (!raw) return { position: null, collapsed: false };
+    const value = JSON.parse(raw) as { x?: unknown; y?: unknown; collapsed?: unknown };
+    const position =
+      typeof value.x === "number" && typeof value.y === "number"
+        ? { x: value.x, y: value.y }
+        : null;
+    return { position, collapsed: value.collapsed === true };
+  } catch {
+    return { position: null, collapsed: false };
+  }
+}
+
+function saveDock(position: DockPosition | null, collapsed: boolean): void {
+  try {
+    if (position) localStorage.setItem(DOCK_KEY, JSON.stringify({ ...position, collapsed }));
+    else localStorage.setItem(DOCK_KEY, JSON.stringify({ collapsed }));
+  } catch {
+    // 忽略。
+  }
+}
+
+/** 把工具条限制在视口内，避免旋转屏幕或改窗口大小后拖不回来。 */
+function clampDock(position: DockPosition, element: HTMLElement | null): DockPosition {
+  const width = element?.offsetWidth ?? 220;
+  const height = element?.offsetHeight ?? 44;
+  const maxX = Math.max(4, window.innerWidth - width - 4);
+  const maxY = Math.max(4, window.innerHeight - height - 4);
+  return {
+    x: Math.min(Math.max(4, position.x), maxX),
+    y: Math.min(Math.max(4, position.y), maxY),
+  };
+}
+
 export default function ControlPage({
   viewer,
   device,
@@ -293,6 +339,8 @@ export default function ControlPage({
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const [filesOpen, setFilesOpen] = useState(false);
   const [remoteFiles] = useState(() => new RemoteFiles((message) => viewer.sendJson(message)));
+  /** `welcome` 里协商出来的能力，手柄等可选输入按它开闸。 */
+  const capsRef = useRef<string[]>([]);
 
   const optionsRef = useRef(options);
   optionsRef.current = options;
@@ -480,12 +528,15 @@ export default function ControlPage({
     const off = viewer.subscribe({
       onOpen: () => {
         setPhase("waiting");
+        const caps = ["clipboard.text"];
+        // 只有浏览器提供 Gamepad API 时才声明手柄能力，老浏览器不会误开。
+        if (typeof navigator.getGamepads === "function") caps.push("input.gamepad");
         viewer.sendJson({
           t: "hello",
           proto: 1,
           token: "",
           client: { name: "网页端", version: WEB_VERSION },
-          caps: ["clipboard.text"],
+          caps,
         });
       },
       onP2pVideo: (stream) => {
@@ -519,6 +570,7 @@ export default function ControlPage({
         if (remoteFiles.handle(message)) return;
         switch (message.t) {
           case "welcome": {
+            capsRef.current = Array.isArray(message.caps) ? message.caps.map(String) : [];
             sendStream(optionsRef.current);
             // 被控端在 welcome 之后会主动推 display.list，不需要（协议里也不能）主动请求。
             break;
@@ -578,10 +630,12 @@ export default function ControlPage({
           case "clipboard": {
             const text = typeof message.text === "string" ? message.text : "";
             if (!text) break;
+            // 记下来，自动同步轮询看到同一内容时不再回传给对方。
+            lastClipRef.current = text;
             navigator.clipboard
               ?.writeText(text)
               .then(() => notify("已同步对方剪贴板"))
-              .catch(() => notify("对方剪贴板已更新（浏览器未授权读取）"));
+              .catch(() => notify("对方剪贴板已更新（浏览器未授权写入）"));
             break;
           }
           case "input.status": {
@@ -725,6 +779,29 @@ export default function ControlPage({
       auto.slow = 0;
       auto.fine = 0;
     };
+    // 手柄：浏览器 Gamepad API 轮询，状态有变化才发（协议是整帧覆盖）。
+    let padRaf = 0;
+    let lastPad = "";
+    const padTick = () => {
+      padRaf = window.requestAnimationFrame(padTick);
+      if (phaseRef.current !== "streaming" || !capsRef.current.includes("input.gamepad")) return;
+      const pad = firstGamepad();
+      if (!pad) {
+        if (lastPad) {
+          lastPad = "";
+          batcherRef.current?.push({ k: "releaseAll" });
+          batcherRef.current?.flush();
+        }
+        return;
+      }
+      const event = readGamepad(pad);
+      const key = JSON.stringify(event);
+      if (key !== lastPad) {
+        lastPad = key;
+        batcherRef.current?.push(event);
+      }
+    };
+    padRaf = window.requestAnimationFrame(padTick);
 
     const statsTimer = window.setInterval(() => {
       // P2P 的画面不进解码器，统计从 RTCPeerConnection.getStats() 取。
@@ -763,6 +840,7 @@ export default function ControlPage({
 
     return () => {
       off();
+      window.cancelAnimationFrame(padRaf);
       canvas?.removeEventListener("wheel", onWheelNative);
       window.clearInterval(statsTimer);
       window.clearInterval(pingTimer);
@@ -805,7 +883,12 @@ export default function ControlPage({
       if (event.repeat) return;
       const mapping = SCAN_CODES[event.code];
       if (!mapping) return;
-      if (event.ctrlKey && event.code === "KeyV") return;
+      if (event.ctrlKey && event.code === "KeyV") {
+        // 主控端按 Ctrl+V：先把本机剪贴板推过去，再让远端真正执行粘贴。
+        event.preventDefault();
+        pasteFromLocal();
+        return;
+      }
       event.preventDefault();
       batcherRef.current?.push({ k: "key", scan: mapping.scan, down: true, ext: mapping.ext });
       batcherRef.current?.flush();
@@ -832,6 +915,49 @@ export default function ControlPage({
     return () => document.removeEventListener("fullscreenchange", onFullscreen);
   }, []);
 
+  // 工具条被拖到别处后，窗口尺寸变化时重新夹回视口内。
+  useEffect(() => {
+    if (!dockPosition) return;
+    const onResize = () =>
+      setDockPosition((current) => (current ? clampDock(current, dockRef.current) : current));
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [dockPosition]);
+
+  // 剪贴板自动同步：浏览器授权后每 1.2 秒看一眼本机剪贴板，
+  // 用户复制完不用再点按钮。未授权（含 http 页面）时静默跳过。
+  useEffect(() => {
+    if (!navigator.clipboard?.readText) return;
+    let timer = 0;
+    let stopped = false;
+    const tick = () => {
+      if (stopped) return;
+      if (
+        phaseRef.current === "streaming" &&
+        document.visibilityState === "visible" &&
+        document.hasFocus()
+      ) {
+        navigator.clipboard
+          .readText()
+          .then((text) => {
+            if (text && text !== lastClipRef.current) {
+              lastClipRef.current = text;
+              viewer.sendJson({ t: "clipboard", text });
+            }
+          })
+          .catch(() => {
+            // 没授权就等用户点「粘贴」或按 Ctrl+V，那里会再试一次。
+          });
+      }
+      timer = window.setTimeout(tick, 1200);
+    };
+    timer = window.setTimeout(tick, 1500);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [viewer]);
+
   async function toggleFullscreen() {
     try {
       if (document.fullscreenElement) await document.exitFullscreen();
@@ -839,6 +965,64 @@ export default function ControlPage({
     } catch {
       notify("浏览器不允许进入全屏");
     }
+  }
+
+  // ---------------------------------------------------------------- 悬浮工具条
+
+  function onDockPointerDown(event: React.PointerEvent<HTMLElement>) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    const element = dockRef.current;
+    if (!element) return;
+    const rect = element.getBoundingClientRect();
+    dockDrag.current = {
+      dx: event.clientX - rect.left,
+      dy: event.clientY - rect.top,
+      startX: event.clientX,
+      startY: event.clientY,
+      moved: false,
+    };
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  function onDockPointerMove(event: React.PointerEvent<HTMLElement>) {
+    const drag = dockDrag.current;
+    if (!drag) return;
+    if (Math.abs(event.clientX - drag.startX) + Math.abs(event.clientY - drag.startY) > 4) {
+      drag.moved = true;
+    }
+    setDockPosition(
+      clampDock({ x: event.clientX - drag.dx, y: event.clientY - drag.dy }, dockRef.current),
+    );
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  function endDockDrag(event: React.PointerEvent<HTMLElement>) {
+    const drag = dockDrag.current;
+    dockDrag.current = null;
+    if (!drag) return;
+    if (drag.moved) {
+      // 拖动结束后浏览器还会补一个 click，别让它顺手把工具条收起/展开。
+      suppressDockClick.current = true;
+      window.setTimeout(() => {
+        suppressDockClick.current = false;
+      }, 0);
+    }
+    saveDock(dockPositionRef.current, dockCollapsed);
+    try {
+      (event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId);
+    } catch {
+      // 指针已经释放，忽略。
+    }
+  }
+
+  function toggleDockCollapsed() {
+    if (suppressDockClick.current) return;
+    const next = !dockCollapsed;
+    setDockCollapsed(next);
+    saveDock(dockPositionRef.current, next);
   }
 
   // ---------------------------------------------------------------- 指针 / 触摸
@@ -1191,18 +1375,53 @@ export default function ControlPage({
     });
   }
 
-  async function sendClipboard() {
-    try {
-      const text = await navigator.clipboard.readText();
-      if (!text) {
-        notify("本机剪贴板为空");
-        return;
-      }
-      viewer.sendJson({ t: "clipboard", text });
-      notify("已发送到对方剪贴板");
-    } catch {
-      notify("浏览器未授权读取剪贴板");
+  function openClipboardPanel() {
+    setClipboardDraft("");
+    setClipboardPanel(true);
+  }
+
+  function sendClipboardText(text: string) {
+    if (!text) {
+      notify("本机剪贴板为空");
+      return;
     }
+    lastClipRef.current = text;
+    viewer.sendJson({ t: "clipboard", text });
+    notify("已发送到对方剪贴板");
+  }
+
+  /** 让被控端执行一次 Ctrl+V。剪贴板消息和按键走同一条 WS，顺序有保证。 */
+  function sendPasteKeys() {
+    const batcher = batcherRef.current;
+    if (!batcher) return;
+    batcher.push({ k: "key", scan: 0x1d, down: true });
+    batcher.push({ k: "key", scan: 0x2f, down: true });
+    batcher.push({ k: "key", scan: 0x2f, down: false });
+    batcher.push({ k: "key", scan: 0x1d, down: false });
+    batcher.flush();
+  }
+
+  /**
+   * 主控端触发粘贴：先同步本机剪贴板，再让远端按 Ctrl+V。
+   *
+   * 浏览器在非 HTTPS 页面不提供 Clipboard API，这时退回带输入框的面板：
+   * 用户在面板里按 Ctrl+V / 长按粘贴，`paste` 事件自带内容，不需要权限。
+   */
+  function pasteFromLocal() {
+    if (!navigator.clipboard?.readText) {
+      openClipboardPanel();
+      return;
+    }
+    navigator.clipboard
+      .readText()
+      .then((text) => {
+        if (text && text !== lastClipRef.current) {
+          lastClipRef.current = text;
+          viewer.sendJson({ t: "clipboard", text });
+        }
+        sendPasteKeys();
+      })
+      .catch(() => openClipboardPanel());
   }
 
   function quickKey(scan: number, ext = false) {
@@ -1466,27 +1685,113 @@ export default function ControlPage({
         </div>
       )}
 
-      <footer className="control-dock">
-        <button type="button" className="dock-btn" onClick={toggleKeyboard}>
-          <Keyboard size={20} />
-          <span>键盘</span>
-        </button>
-        <button type="button" className="dock-btn" onClick={sendClipboard}>
-          <Clipboard size={20} />
-          <span>粘贴</span>
-        </button>
-        <button type="button" className="dock-btn" onClick={toggleFullscreen}>
-          {fullscreen ? <Minimize size={20} /> : <Maximize size={20} />}
-          <span>全屏</span>
-        </button>
-        <button type="button" className="dock-btn" onClick={() => quickKey(0x01)} aria-label="Esc">
-          <span className="dock-key">Esc</span>
-        </button>
-        <button type="button" className="dock-btn" onClick={() => quickKey(0x1c)}>
-          <span className="dock-key">↵</span>
-          <span>回车</span>
-        </button>
-      </footer>
+      <div
+        ref={dockRef}
+        className={`control-dock ${dockCollapsed ? "is-collapsed" : ""}`}
+        style={
+          dockPosition
+            ? { left: dockPosition.x, top: dockPosition.y, bottom: "auto", transform: "none" }
+            : undefined
+        }
+        role="toolbar"
+        aria-label="远程操作"
+      >
+        {dockCollapsed ? (
+          <button
+            type="button"
+            className="dock-handle"
+            onPointerDown={onDockPointerDown}
+            onPointerMove={onDockPointerMove}
+            onPointerUp={endDockDrag}
+            onPointerCancel={endDockDrag}
+            onClick={toggleDockCollapsed}
+            aria-label="展开操作栏"
+            title="展开操作栏（可拖动）"
+          >
+            <ChevronUp size={18} />
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="dock-grip"
+              onPointerDown={onDockPointerDown}
+              onPointerMove={onDockPointerMove}
+              onPointerUp={endDockDrag}
+              onPointerCancel={endDockDrag}
+              aria-label="拖动操作栏"
+              title="拖动可移动，点右侧箭头收起"
+            >
+              <GripVertical size={16} />
+            </button>
+            <button type="button" className="dock-btn" onClick={toggleKeyboard}>
+              <Keyboard size={20} />
+              <span>键盘</span>
+            </button>
+            <button type="button" className="dock-btn" onClick={pasteFromLocal} title="把本机剪贴板同步到被控端并粘贴">
+              <Clipboard size={20} />
+              <span>粘贴</span>
+            </button>
+            <button type="button" className="dock-btn" onClick={toggleFullscreen}>
+              {fullscreen ? <Minimize size={20} /> : <Maximize size={20} />}
+              <span>全屏</span>
+            </button>
+            <button type="button" className="dock-btn" onClick={() => quickKey(0x01)} aria-label="Esc">
+              <span className="dock-key">Esc</span>
+            </button>
+            <button type="button" className="dock-btn" onClick={() => quickKey(0x1c)}>
+              <span className="dock-key">↵</span>
+              <span>回车</span>
+            </button>
+            <button
+              type="button"
+              className="dock-collapse"
+              onClick={toggleDockCollapsed}
+              aria-label="收起操作栏"
+              title="收起操作栏"
+            >
+              <ChevronDown size={16} />
+            </button>
+          </>
+        )}
+      </div>
+
+      {clipboardPanel && (
+        <div className="clipboard-sheet">
+          <div className="sheet-title">同步剪贴板</div>
+          <textarea
+            className="clipboard-input"
+            autoFocus
+            placeholder="在这里按 Ctrl+V（手机长按粘贴），内容会发到被控端并粘贴…"
+            value={clipboardDraft}
+            onChange={(event) => setClipboardDraft(event.target.value)}
+            onPaste={(event) => {
+              const text = event.clipboardData.getData("text");
+              if (!text) return;
+              event.preventDefault();
+              setClipboardDraft(text);
+              sendClipboardText(text);
+              sendPasteKeys();
+              setClipboardPanel(false);
+            }}
+          />
+          <div className="clipboard-actions">
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => {
+                sendClipboardText(clipboardDraft);
+                setClipboardPanel(false);
+              }}
+            >
+              发送
+            </button>
+            <button type="button" className="ghost-btn" onClick={() => setClipboardPanel(false)}>
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
 
       {keyboardOpen && (
         <div className="keyboard-dock">

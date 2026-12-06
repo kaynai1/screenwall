@@ -14,7 +14,7 @@ use screenwall_proto::cloud::{
 };
 use screenwall_proto::{
     codes, encode_frame, ActualAudio, ActualVideo, AudioCodec, AudioStats, AudioSubOk,
-    AudioVolumeOk, Capabilities, ClipboardSync, DisplayList, ErrorMsg, FileAccept, FileCancel,
+    AudioVolumeOk, ClipboardSync, DisplayList, ErrorMsg, FileAccept, FileCancel,
     FileChunk, FileComplete, FileDone, FileGet, FileItem, FileListOk, FileOffer, FileProgress,
     FrameCodec, FrameHeader, FrameType, InputStatus, Limits, Message, PeerInfo, Pong, PowerOk,
     SasMethod, ScreenInfo, SecureAttentionOk, Stats, Status, SubInfo, VideoBitrate, VideoCodec,
@@ -591,7 +591,10 @@ async fn session_task(
     }
 
     // 对端没声明 caps 时按 v1 基线处理，这样老主控端仍然能用全部 v1 功能。
-    let agreed = Capabilities::with_peer_and(hello.caps.clone(), crate::h264::capabilities());
+    let agreed = crate::gamepad::restrict(Capabilities::with_peer_and(
+        hello.caps.clone(),
+        crate::h264::capabilities(),
+    ));
     // 新主控端才认识 `input.status`；老主控端连解析都会失败，直接不发。
     let report_uipi = agreed.contains(INPUT_UIPI);
     tracing::info!(

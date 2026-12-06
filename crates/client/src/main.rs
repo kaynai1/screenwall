@@ -33,7 +33,7 @@ use screenwall_proto::{
     AudioVolumeGet, Capabilities, ClipboardSync, DisplayInfo, FrameCodec, FrameType, Hello,
     InputBatch, InputEvent, Message, PeerInfo, Ping, PowerAction, PowerRequest, SasMethod,
     SecureAttention, StreamKind, VideoBitrate, VideoCodec, VideoKeyframe, VideoSub, VideoUnsub,
-    DISPLAY_ALL, INPUT_SAS, PROTO_VERSION,
+    DISPLAY_ALL, INPUT_GAMEPAD, INPUT_SAS, PROTO_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -716,6 +716,8 @@ struct Tasks {
     host: Option<tauri::async_runtime::JoinHandle<()>>,
     adapt: Option<tauri::async_runtime::JoinHandle<()>>,
     clipboard: Option<tauri::async_runtime::JoinHandle<()>>,
+    /// 主控端物理手柄 → 被控端虚拟手柄。
+    pad: Option<tauri::async_runtime::JoinHandle<()>>,
     /// 直连监听；独立于 host/view，未登录也要跑。
     direct: Option<tauri::async_runtime::JoinHandle<()>>,
 }
@@ -3650,6 +3652,156 @@ async fn clipboard_loop(shared: Arc<Shared>) {
     }
 }
 
+/// 主控端手柄：把本机物理手柄采样成协议 `Pad` 事件，被控端通过 ViGEmBus
+/// 变成一只 Xbox 360 手柄。只在双方协商出 `input.gamepad` 时发送。
+async fn gamepad_loop(shared: Arc<Shared>) {
+    let mut gilrs = match gilrs::Gilrs::new() {
+        Ok(gilrs) => gilrs,
+        Err(error) => {
+            tracing::info!(%error, "手柄子系统不可用，跳过手柄同步");
+            return;
+        }
+    };
+    let mut ticker = tokio::time::interval(Duration::from_millis(16));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // 上一次发出的状态；None 表示还没发过。
+    let mut last_sent: Option<PadState> = None;
+    let mut session_seen = 0u32;
+
+    loop {
+        ticker.tick().await;
+        // 事件只是用来刷新 gilrs 内部缓存状态，具体数值从 gamepad 上读。
+        while gilrs.next_event().is_some() {}
+
+        let control = shared.control.read().await.clone();
+        let Some(control) = control else {
+            session_seen = 0;
+            last_sent = None;
+            continue;
+        };
+        if session_seen != control.session {
+            // 换会话：新会话还没收到我们的手柄状态，重新同步一次。
+            session_seen = control.session;
+            last_sent = None;
+        }
+        let allowed = control
+            .peer_caps
+            .as_ref()
+            .is_some_and(|caps| caps.contains(INPUT_GAMEPAD));
+        if !allowed {
+            continue;
+        }
+
+        let state = match gilrs.gamepads().find(|(_, pad)| pad.is_connected()) {
+            Some((_, gamepad)) => sample_pad(&gamepad),
+            // 手柄拔掉：发一帧全零，避免被控端按键卡住。
+            None => PadState::default(),
+        };
+        if last_sent == Some(state) {
+            continue;
+        }
+        last_sent = Some(state);
+        if let Some(out) = control_out(&shared, control.session).await {
+            let batch = InputBatch {
+                events: vec![InputEvent::Pad {
+                    buttons: state.buttons,
+                    axes: state.axes,
+                    triggers: state.triggers,
+                }],
+            };
+            let _ = send_tunnel_json(&out, control.session, &Message::Input(batch));
+        }
+    }
+}
+
+/// 一帧手柄状态，用来判重。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PadState {
+    buttons: u16,
+    axes: [i16; 4],
+    triggers: [u8; 2],
+}
+
+impl Default for PadState {
+    fn default() -> Self {
+        Self {
+            buttons: 0,
+            axes: [0; 4],
+            triggers: [0; 2],
+        }
+    }
+}
+
+/// 读一只 gilrs 手柄，映射到 XInput 语义。
+fn sample_pad(gamepad: &gilrs::Gamepad<'_>) -> PadState {
+    use gilrs::{Axis, Button};
+    use screenwall_proto::messages::pad;
+
+    let mut buttons = 0u16;
+    // TL/TR 是肩键，TL2/TR2 才是模拟扳机；后者只进 triggers。
+    for (button, bit) in [
+        (Button::South, pad::A),
+        (Button::East, pad::B),
+        (Button::West, pad::X),
+        (Button::North, pad::Y),
+        (Button::LeftTrigger, pad::LB),
+        (Button::RightTrigger, pad::RB),
+        (Button::Select, pad::BACK),
+        (Button::Start, pad::START),
+        (Button::Mode, pad::GUIDE),
+        (Button::LeftThumb, pad::LTHUMB),
+        (Button::RightThumb, pad::RTHUMB),
+        (Button::DPadUp, pad::UP),
+        (Button::DPadDown, pad::DOWN),
+        (Button::DPadLeft, pad::LEFT),
+        (Button::DPadRight, pad::RIGHT),
+    ] {
+        if gamepad.is_pressed(button) {
+            buttons |= bit;
+        }
+    }
+
+    let axis = |value: f32| -> i16 {
+        if !value.is_finite() || value.abs() < 0.08 {
+            return 0;
+        }
+        (value.clamp(-1.0, 1.0) * 32767.0).round() as i16
+    };
+    // gilrs/SDL 的 Y 轴向下为正，XInput 向上为正。
+    let axes = [
+        axis(gamepad.value(Axis::LeftStickX)),
+        axis(-gamepad.value(Axis::LeftStickY)),
+        axis(gamepad.value(Axis::RightStickX)),
+        axis(-gamepad.value(Axis::RightStickY)),
+    ];
+
+    let trigger = |value: f32, pressed: bool| -> u8 {
+        if pressed {
+            return 255;
+        }
+        if !value.is_finite() {
+            return 0;
+        }
+        (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    let triggers = [
+        trigger(
+            gamepad.value(Axis::LeftZ),
+            gamepad.is_pressed(Button::LeftTrigger2),
+        ),
+        trigger(
+            gamepad.value(Axis::RightZ),
+            gamepad.is_pressed(Button::RightTrigger2),
+        ),
+    ];
+
+    PadState {
+        buttons,
+        axes,
+        triggers,
+    }
+}
+
 /// 自动适应网络：按实测帧率在画质阶梯上滑动，兼顾流畅和清晰。
 async fn adapt_loop(app: AppHandle, shared: Arc<Shared>) {
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
@@ -4411,6 +4563,27 @@ async fn end_session(
 fn spawn_tasks(app: AppHandle, shared: Arc<Shared>) {
     shared.pending_control_requests.lock().unwrap().clear();
 
+    // 剪贴板同步与连接方式无关：中转、连接码、局域网直连都要跑。
+    // 每次重启任务先停掉旧循环，避免设置变更后叠出第二条。
+    if let Some(handle) = shared.tasks.lock().unwrap().clipboard.take() {
+        handle.abort();
+    }
+    let clipboard_shared = shared.clone();
+    let clipboard_task = tauri::async_runtime::spawn(async move {
+        clipboard_loop(clipboard_shared).await;
+    });
+    shared.tasks.lock().unwrap().clipboard = Some(clipboard_task);
+
+    // 手柄同步同样与连接方式无关；没有手柄手柄子系统会空闲返回。
+    if let Some(handle) = shared.tasks.lock().unwrap().pad.take() {
+        handle.abort();
+    }
+    let pad_shared = shared.clone();
+    let pad_task = tauri::async_runtime::spawn(async move {
+        gamepad_loop(pad_shared).await;
+    });
+    shared.tasks.lock().unwrap().pad = Some(pad_task);
+
     // 本机模式：不碰任何服务器接口，只跑局域网直连监听。
     //
     // view/host 两条循环在没有 token 时会立刻 return（见各自开头），
@@ -4470,10 +4643,6 @@ fn spawn_tasks(app: AppHandle, shared: Arc<Shared>) {
     let adapt = tauri::async_runtime::spawn(async move {
         adapt_loop(adapt_app, adapt_shared).await;
     });
-    let clipboard_shared = shared.clone();
-    let clipboard_task = tauri::async_runtime::spawn(async move {
-        clipboard_loop(clipboard_shared).await;
-    });
     // 直连监听独立于上面四条：它不依赖账号，未登录时也要跑。
     let direct_shared = shared.clone();
     let direct_app = app.clone();
@@ -4484,7 +4653,6 @@ fn spawn_tasks(app: AppHandle, shared: Arc<Shared>) {
     tasks.host = Some(host);
     tasks.view = Some(view);
     tasks.adapt = Some(adapt);
-    tasks.clipboard = Some(clipboard_task);
     tasks.direct = Some(direct_task);
 }
 
@@ -4514,6 +4682,9 @@ fn stop_tasks(shared: &Shared) {
         handle.abort();
     }
     if let Some(handle) = shared.tasks.lock().unwrap().clipboard.take() {
+        handle.abort();
+    }
+    if let Some(handle) = shared.tasks.lock().unwrap().pad.take() {
         handle.abort();
     }
     if let Some(handle) = shared.tasks.lock().unwrap().direct.take() {

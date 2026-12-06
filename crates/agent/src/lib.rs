@@ -13,6 +13,7 @@ pub mod discovery;
 pub mod display;
 pub mod dxgi;
 pub mod files;
+pub mod gamepad;
 pub mod h264;
 pub mod input;
 pub mod nat;

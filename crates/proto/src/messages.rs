@@ -425,7 +425,39 @@ pub enum InputEvent {
     Text {
         text: String,
     },
+    /// 手柄状态快照（整帧覆盖，不是边沿事件）。
+    ///
+    /// 只有双方都声明 `input.gamepad` 时才会出现；被控端通过 ViGEmBus
+    /// 虚拟成一只 Xbox 360 手柄。主控端按自己的采样率发送，状态不变时可停止发送，
+    /// 被控端保留最后一次状态。
+    Pad {
+        /// XInput 兼容的按钮位图，见 [`pad`] 里的常量。
+        buttons: u16,
+        /// 左/右摇杆：`[lx, ly, rx, ry]`，范围 -32768..=32767，向上/向左为负。
+        axes: [i16; 4],
+        /// 左/右扳机：`[lt, rt]`，0..=255。
+        triggers: [u8; 2],
+    },
     ReleaseAll,
+}
+
+/// 手柄按钮位图，布局与 `XINPUT_GAMEPAD.wButtons` 一致。
+pub mod pad {
+    pub const UP: u16 = 0x0001;
+    pub const DOWN: u16 = 0x0002;
+    pub const LEFT: u16 = 0x0004;
+    pub const RIGHT: u16 = 0x0008;
+    pub const START: u16 = 0x0010;
+    pub const BACK: u16 = 0x0020;
+    pub const LTHUMB: u16 = 0x0040;
+    pub const RTHUMB: u16 = 0x0080;
+    pub const LB: u16 = 0x0100;
+    pub const RB: u16 = 0x0200;
+    pub const GUIDE: u16 = 0x0400;
+    pub const A: u16 = 0x1000;
+    pub const B: u16 = 0x2000;
+    pub const X: u16 = 0x4000;
+    pub const Y: u16 = 0x8000;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1007,6 +1039,28 @@ mod tests {
         });
         let text = msg.to_json();
         assert!(text.contains("\"k\":\"releaseAll\""), "{text}");
+        assert_eq!(Message::parse(&text).unwrap(), msg);
+    }
+
+    #[test]
+    fn pad_event_roundtrip() {
+        let msg = Message::Input(InputBatch {
+            events: vec![
+                InputEvent::Pad {
+                    buttons: pad::A | pad::START,
+                    axes: [-16384, 32767, 0, -1],
+                    triggers: [255, 12],
+                },
+                InputEvent::Pad {
+                    buttons: 0,
+                    axes: [0; 4],
+                    triggers: [0, 0],
+                },
+            ],
+        });
+        let text = msg.to_json();
+        assert!(text.contains("\"k\":\"pad\""), "{text}");
+        assert!(text.contains("\"triggers\":[255,12]"), "{text}");
         assert_eq!(Message::parse(&text).unwrap(), msg);
     }
 

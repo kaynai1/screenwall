@@ -12,7 +12,91 @@ export type InputEvent =
   | { k: "wheel"; delta: [number, number] }
   | { k: "key"; scan: number; down: boolean; ext?: boolean }
   | { k: "text"; text: string }
+  | { k: "pad"; buttons: number; axes: [number, number, number, number]; triggers: [number, number] }
   | { k: "releaseAll" };
+
+/** 手柄按钮位图，与 `XINPUT_GAMEPAD.wButtons` 一致（见 crates/proto）。 */
+const PAD = {
+  A: 0x1000,
+  B: 0x2000,
+  X: 0x4000,
+  Y: 0x8000,
+  LB: 0x0100,
+  RB: 0x0200,
+  BACK: 0x0020,
+  START: 0x0010,
+  LTHUMB: 0x0040,
+  RTHUMB: 0x0080,
+  UP: 0x0001,
+  DOWN: 0x0002,
+  LEFT: 0x0004,
+  RIGHT: 0x0008,
+  GUIDE: 0x0400,
+} as const;
+
+/** 浏览器 "standard" 布局的按钮序号 → XInput 位。 */
+const GAMEPAD_BUTTONS: Array<[number, number]> = [
+  [0, PAD.A],
+  [1, PAD.B],
+  [2, PAD.X],
+  [3, PAD.Y],
+  [4, PAD.LB],
+  [5, PAD.RB],
+  [8, PAD.BACK],
+  [9, PAD.START],
+  [10, PAD.LTHUMB],
+  [11, PAD.RTHUMB],
+  [12, PAD.UP],
+  [13, PAD.DOWN],
+  [14, PAD.LEFT],
+  [15, PAD.RIGHT],
+  [16, PAD.GUIDE],
+];
+
+const AXIS_DEADZONE = 0.08;
+
+/** 摇杆 -1..1 → i16；死区内归零，避免虚拟手柄自己漂移。 */
+function axisValue(value: number, invert = false): number {
+  const normalized = invert ? -value : value;
+  if (!Number.isFinite(normalized) || Math.abs(normalized) < AXIS_DEADZONE) return 0;
+  const clamped = Math.max(-1, Math.min(1, normalized));
+  return Math.round(clamped * 32767);
+}
+
+/** 把浏览器手柄转成一帧协议状态；对端会整帧覆盖虚拟手柄。 */
+export function readGamepad(pad: Gamepad): InputEvent {
+  let buttons = 0;
+  for (const [index, bit] of GAMEPAD_BUTTONS) {
+    if (pad.buttons[index]?.pressed) buttons |= bit;
+  }
+  const trigger = (index: number): number => {
+    const button = pad.buttons[index];
+    if (!button) return 0;
+    const value = Number.isFinite(button.value) && button.value > 0 ? button.value : button.pressed ? 1 : 0;
+    return Math.round(Math.max(0, Math.min(1, value)) * 255);
+  };
+  return {
+    k: "pad",
+    buttons,
+    // XInput 的 Y 轴向上为正，浏览器标准布局向下为正，所以要反过来。
+    axes: [
+      axisValue(pad.axes[0] ?? 0),
+      axisValue(pad.axes[1] ?? 0, true),
+      axisValue(pad.axes[2] ?? 0),
+      axisValue(pad.axes[3] ?? 0, true),
+    ],
+    triggers: [trigger(6), trigger(7)],
+  };
+}
+
+/** 当前连着的第一个手柄；没有就返回 null。 */
+export function firstGamepad(): Gamepad | null {
+  if (typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") return null;
+  for (const pad of navigator.getGamepads()) {
+    if (pad?.connected) return pad;
+  }
+  return null;
+}
 
 export const SCAN_CODES: Record<string, ScanMapping> = {
   Escape: { scan: 0x01, ext: false },
