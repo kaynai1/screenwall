@@ -41,6 +41,13 @@ import {
   type PadFrame,
 } from "../input";
 import { CODEC_OPUS, CODEC_PCM16, MEDIA_AUDIO, MEDIA_VIDEO, DISPLAY_ALL } from "../protocol";
+import {
+  imageBlobToBase64,
+  imageDataUrl,
+  readClipboardImage,
+  readClipboardPayload,
+  writeClipboardImage,
+} from "../clipboard";
 import { VideoRenderer } from "../video";
 import { WEB_VERSION } from "../version";
 import FileBrowser from "./FileBrowser";
@@ -371,6 +378,8 @@ export default function ControlPage({
   dockPositionRef.current = dockPosition;
   const [clipboardPanel, setClipboardPanel] = useState(false);
   const [clipboardDraft, setClipboardDraft] = useState("");
+  /** 面板里预览的远端图片（base64 PNG）；空串表示当前是文本面板。 */
+  const [clipboardImage, setClipboardImage] = useState("");
   /** 虚拟触屏手柄是否展开。 */
   const [virtualPad, setVirtualPad] = useState(false);
   const virtualPadRef = useRef(virtualPad);
@@ -379,6 +388,10 @@ export default function ControlPage({
   const capsRef = useRef<string[]>([]);
   /** 最近一次同步过的剪贴板文本，自动轮询看到同一内容时不再回传。 */
   const lastClipRef = useRef("");
+  /** 最近一次同步过的剪贴板图片（base64 PNG），同样用于去重。 */
+  const lastImageRef = useRef("");
+  /** 浏览器已经授权过一次 `clipboard.read()`，轮询才去读图片。 */
+  const imageReadableRef = useRef(false);
 
   const optionsRef = useRef(options);
   optionsRef.current = options;
@@ -592,7 +605,8 @@ export default function ControlPage({
     const off = viewer.subscribe({
       onOpen: () => {
         setPhase("waiting");
-        const caps = ["clipboard.text"];
+        // 图片剪贴板收到后至少能在预览面板里复制/下载，所以无条件声明。
+        const caps = ["clipboard.text", "clipboard.image"];
         // 只有浏览器提供 Gamepad API 时才声明手柄能力，老浏览器不会误开。
         if (typeof navigator.getGamepads === "function") {
           caps.push("input.gamepad");
@@ -704,10 +718,26 @@ export default function ControlPage({
             break;
           }
           case "clipboard": {
+            const image = typeof message.image === "string" ? message.image : "";
+            if (image) {
+              // 记下来，自动同步轮询看到同一张图时不再回传。
+              lastImageRef.current = image;
+              lastClipRef.current = "";
+              writeClipboardImage(image)
+                .then(() => notify("已同步对方的图片剪贴板"))
+                .catch(() => {
+                  // 浏览器不允许静默写入（未授权 / 非 HTTPS）时给个可点的面板。
+                  setClipboardImage(image);
+                  setClipboardPanel(true);
+                  notify("收到图片，点「复制图片」写入本机剪贴板");
+                });
+              break;
+            }
             const text = typeof message.text === "string" ? message.text : "";
             if (!text) break;
             // 记下来，自动同步轮询看到同一内容时不再回传给对方。
             lastClipRef.current = text;
+            lastImageRef.current = "";
             navigator.clipboard
               ?.writeText(text)
               .then(() => notify("已同步对方剪贴板"))
@@ -1029,10 +1059,26 @@ export default function ControlPage({
       ) {
         navigator.clipboard
           .readText()
-          .then((text) => {
-            if (text && text !== lastClipRef.current) {
-              lastClipRef.current = text;
-              viewer.sendJson({ t: "clipboard", text });
+          .then(async (text) => {
+            if (text) {
+              if (text !== lastClipRef.current) {
+                lastClipRef.current = text;
+                lastImageRef.current = "";
+                viewer.sendJson({ t: "clipboard", text });
+              }
+              return;
+            }
+            // 文本为空时再看一眼图片。`clipboard.read()` 需要授权，只有用户在
+            // 「粘贴」里成功读过一次之后才轮询，否则每次都会拒绝。
+            if (!imageReadableRef.current || !navigator.clipboard.read) return;
+            try {
+              const image = await readClipboardImage();
+              if (image && image !== lastImageRef.current) {
+                lastImageRef.current = image;
+                viewer.sendJson({ t: "clipboard", image });
+              }
+            } catch {
+              imageReadableRef.current = false;
             }
           })
           .catch(() => {
@@ -1516,6 +1562,8 @@ export default function ControlPage({
 
   function openClipboardPanel() {
     setClipboardDraft("");
+    setClipboardImage("");
+    setFilesOpen(false);
     setClipboardPanel(true);
   }
 
@@ -1525,8 +1573,38 @@ export default function ControlPage({
       return;
     }
     lastClipRef.current = text;
+    lastImageRef.current = "";
     viewer.sendJson({ t: "clipboard", text });
     notify("已发送到对方剪贴板");
+  }
+
+  function sendClipboardImage(image: string) {
+    lastImageRef.current = image;
+    lastClipRef.current = "";
+    viewer.sendJson({ t: "clipboard", image });
+    notify("已发送图片到对方剪贴板");
+  }
+
+  /** 浏览器拿不到系统剪贴板的文件列表，粘贴/拖入的文件改走文件传输。 */
+  function sendClipboardFiles(files: File[]) {
+    if (files.length === 0) return;
+    void sendFiles(files);
+    setClipboardPanel(false);
+    notify(`已开始上传 ${files.length} 个文件到被控端下载目录`);
+  }
+
+  /** 面板里的「复制图片」：在用户手势里把远端图片写进本机剪贴板。 */
+  async function copyClipboardImage() {
+    if (!clipboardImage) return;
+    try {
+      await writeClipboardImage(clipboardImage);
+      notify("图片已写入本机剪贴板");
+      setClipboardPanel(false);
+    } catch (error) {
+      notify(
+        `写入剪贴板失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   /** 让被控端执行一次 Ctrl+V。剪贴板消息和按键走同一条 WS，顺序有保证。 */
@@ -1547,20 +1625,36 @@ export default function ControlPage({
    * 用户在面板里按 Ctrl+V / 长按粘贴，`paste` 事件自带内容，不需要权限。
    */
   function pasteFromLocal() {
-    if (!navigator.clipboard?.readText) {
-      openClipboardPanel();
-      return;
-    }
-    navigator.clipboard
-      .readText()
-      .then((text) => {
-        if (text && text !== lastClipRef.current) {
-          lastClipRef.current = text;
-          viewer.sendJson({ t: "clipboard", text });
+    void (async () => {
+      // `read()` 能一次拿到文本和图片，且在点击/按键的手势栈里调用最稳。
+      try {
+        const payload = await readClipboardPayload();
+        if (payload.text) {
+          if (payload.text !== lastClipRef.current) {
+            lastClipRef.current = payload.text;
+            lastImageRef.current = "";
+            viewer.sendJson({ t: "clipboard", text: payload.text });
+          }
+          sendPasteKeys();
+          return;
         }
+        if (payload.image) {
+          imageReadableRef.current = true;
+          if (payload.image !== lastImageRef.current) {
+            lastImageRef.current = payload.image;
+            viewer.sendJson({ t: "clipboard", image: payload.image });
+          }
+          sendPasteKeys();
+          return;
+        }
+        // 剪贴板是空的：仍然发 Ctrl+V，让远端自己粘它现有的内容。
         sendPasteKeys();
-      })
-      .catch(() => openClipboardPanel());
+        return;
+      } catch {
+        // 没有读权限（http 页面或用户拒绝）就退回粘贴面板。
+        openClipboardPanel();
+      }
+    })();
   }
 
   function quickKey(scan: number, ext = false) {
@@ -1931,38 +2025,97 @@ export default function ControlPage({
 
       {clipboardPanel && (
         <div className="clipboard-sheet">
-          <div className="sheet-title">同步剪贴板</div>
-          <textarea
-            className="clipboard-input"
-            autoFocus
-            placeholder="在这里按 Ctrl+V（手机长按粘贴），内容会发到被控端并粘贴…"
-            value={clipboardDraft}
-            onChange={(event) => setClipboardDraft(event.target.value)}
-            onPaste={(event) => {
-              const text = event.clipboardData.getData("text");
-              if (!text) return;
-              event.preventDefault();
-              setClipboardDraft(text);
-              sendClipboardText(text);
-              sendPasteKeys();
-              setClipboardPanel(false);
-            }}
-          />
-          <div className="clipboard-actions">
-            <button
-              type="button"
-              className="ghost-btn"
-              onClick={() => {
-                sendClipboardText(clipboardDraft);
-                setClipboardPanel(false);
-              }}
-            >
-              发送
-            </button>
-            <button type="button" className="ghost-btn" onClick={() => setClipboardPanel(false)}>
-              关闭
-            </button>
-          </div>
+          <div className="sheet-title">{clipboardImage ? "剪贴板图片" : "同步剪贴板"}</div>
+          {clipboardImage ? (
+            <>
+              <img
+                className="clipboard-image"
+                src={imageDataUrl(clipboardImage)}
+                alt="对方剪贴板里的图片"
+              />
+              <div className="clipboard-actions">
+                <button type="button" className="ghost-btn" onClick={() => void copyClipboardImage()}>
+                  复制图片
+                </button>
+                <a
+                  className="ghost-btn"
+                  download="clipboard.png"
+                  href={imageDataUrl(clipboardImage)}
+                >
+                  下载
+                </a>
+                <button type="button" className="ghost-btn" onClick={() => setClipboardPanel(false)}>
+                  关闭
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <textarea
+                className="clipboard-input"
+                autoFocus
+                placeholder="在这里按 Ctrl+V（手机长按粘贴）或拖入文件；文本、图片或文件都会发到被控端…"
+                value={clipboardDraft}
+                onChange={(event) => setClipboardDraft(event.target.value)}
+                onDragOver={(event) => event.preventDefault()}
+                onDrop={(event) => {
+                  if (event.dataTransfer.files.length === 0) return;
+                  event.preventDefault();
+                  sendClipboardFiles(Array.from(event.dataTransfer.files));
+                }}
+                onPaste={(event) => {
+                  const files: File[] = [];
+                  for (const item of Array.from(event.clipboardData.items)) {
+                    if (item.kind !== "file") continue;
+                    const entry = item.getAsFile();
+                    if (entry) files.push(entry);
+                  }
+                  const imageFile = files.find((entry) => entry.type.startsWith("image/"));
+                  if (imageFile) {
+                    event.preventDefault();
+                    void (async () => {
+                      const image = await imageBlobToBase64(imageFile);
+                      if (!image) {
+                        notify("图片太大（超过 8 MB）或格式不支持");
+                        return;
+                      }
+                      sendClipboardImage(image);
+                      sendPasteKeys();
+                      setClipboardPanel(false);
+                    })();
+                    return;
+                  }
+                  if (files.length > 0) {
+                    event.preventDefault();
+                    sendClipboardFiles(files);
+                    return;
+                  }
+                  const text = event.clipboardData.getData("text");
+                  if (!text) return;
+                  event.preventDefault();
+                  setClipboardDraft(text);
+                  sendClipboardText(text);
+                  sendPasteKeys();
+                  setClipboardPanel(false);
+                }}
+              />
+              <div className="clipboard-actions">
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => {
+                    sendClipboardText(clipboardDraft);
+                    setClipboardPanel(false);
+                  }}
+                >
+                  发送
+                </button>
+                <button type="button" className="ghost-btn" onClick={() => setClipboardPanel(false)}>
+                  关闭
+                </button>
+              </div>
+            </>
+          )}
         </div>
       )}
 

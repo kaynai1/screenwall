@@ -711,10 +711,22 @@ textarea {
   outline: none;
 }
 
+.clipboard-image {
+  max-width: 100%;
+  max-height: min(46vh, 320px);
+  object-fit: contain;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
 .clipboard-actions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.clipboard-actions a.ghost-btn {
+  text-decoration: none;
 }
 
 .clipboard-actions .ghost-btn {
