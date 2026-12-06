@@ -17,9 +17,9 @@ use screenwall_proto::{
     AudioVolumeOk, ClipboardSync, DisplayList, ErrorMsg, FileAccept, FileCancel,
     FileChunk, FileComplete, FileDone, FileGet, FileItem, FileListOk, FileOffer, FileProgress,
     FrameCodec, FrameHeader, FrameType, InputStatus, Limits, Message, PeerInfo, Pong, PowerOk,
-    SasMethod, ScreenInfo, SecureAttentionOk, Stats, Status, SubInfo, VideoBitrate, VideoCodec,
-    VideoSub, VideoSubOk, Welcome, WolOk, CLIPBOARD_IMAGE, DISPLAY_ALL, FILE_WINDOW_BYTES,
-    INPUT_UIPI, PROTO_VERSION,
+    PadRumble, SasMethod, ScreenInfo, SecureAttentionOk, Stats, Status, SubInfo, VideoBitrate,
+    VideoCodec, VideoSub, VideoSubOk, Welcome, WolOk, CLIPBOARD_IMAGE, DISPLAY_ALL,
+    FILE_WINDOW_BYTES, INPUT_RUMBLE, INPUT_UIPI, PROTO_VERSION,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -636,12 +636,23 @@ async fn session_task(
     if !send_message(&session, &out, &build_status(&state)) {
         return;
     }
+    // 新会话补发一次当前震动：游戏可能一直保持着同一强度，没有新的变化通知。
+    if agreed.contains(INPUT_RUMBLE) {
+        let [left, right] = crate::gamepad::current_rumble();
+        if left != 0 || right != 0 {
+            send_message(&session, &out, &Message::PadRumble(PadRumble { left, right }));
+        }
+    }
 
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut clipboard_tick = tokio::time::interval(Duration::from_millis(400));
     clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut clip_seq = clipboard::sequence();
+    // 游戏震动变化很碎，30Hz 轮询已经比 60fps 的游戏画面更细；只有变化才发。
+    let mut rumble_tick = tokio::time::interval(Duration::from_millis(33));
+    rumble_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let report_rumble = agreed.contains(INPUT_RUMBLE);
 
     // 本会话的出流量（视频 + 音频 + 文件块），用于 status.stats.kbps。
     let traffic = Arc::new(stats::ByteCounter::default());
@@ -669,6 +680,15 @@ async fn session_task(
                 let subs = video_sub.iter().cloned().collect();
                 if !send_message(&session, &out, &build_status_with(&state, stats, subs)) {
                     break;
+                }
+            }
+            _ = rumble_tick.tick() => {
+                if report_rumble {
+                    if let Some([left, right]) = crate::gamepad::take_rumble() {
+                        if !send_message(&session, &out, &Message::PadRumble(PadRumble { left, right })) {
+                            break;
+                        }
+                    }
                 }
             }
             _ = clipboard_tick.tick() => {

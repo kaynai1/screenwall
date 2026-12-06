@@ -776,6 +776,8 @@ struct Shared {
     clipboard_on: AtomicBool,
     /// 主控端物理手柄的电量（本地读取，不经过协议）；没有手柄或没开会话时为 `None`。
     pad_battery: StdMutex<Option<PadBattery>>,
+    /// 被控端游戏回传的震动强度（左/右马达 0–255），由接收循环写入。
+    pad_rumble: StdMutex<[u8; 2]>,
     /// 屏幕墙缩略图会话。
     wall: StdMutex<wall::Hub>,
     /// 群控广播会话。
@@ -3674,6 +3676,10 @@ async fn gamepad_loop(app: AppHandle, shared: Arc<Shared>) {
     let mut battery_due = true;
     let mut battery_at = Instant::now();
     let mut pad_connected = false;
+    // 被控端回传的震动，量化到 50ms 一次回放到物理手柄。
+    let mut ff: Option<gilrs::ff::Effect> = None;
+    let mut ff_state = [0u8; 2];
+    let mut ff_at = Instant::now();
 
     loop {
         ticker.tick().await;
@@ -3685,6 +3691,8 @@ async fn gamepad_loop(app: AppHandle, shared: Arc<Shared>) {
             session_seen = 0;
             last_sent = None;
             battery_due = true;
+            stop_rumble(&shared, &mut ff);
+            ff_state = [0, 0];
             publish_battery(&app, &shared, &mut battery, None);
             continue;
         };
@@ -3693,20 +3701,23 @@ async fn gamepad_loop(app: AppHandle, shared: Arc<Shared>) {
             session_seen = control.session;
             last_sent = None;
             battery_due = true;
+            stop_rumble(&shared, &mut ff);
+            ff_state = [0, 0];
         }
         let allowed = control
             .peer_caps
             .as_ref()
             .is_some_and(|caps| caps.contains(INPUT_GAMEPAD));
         if !allowed {
+            stop_rumble(&shared, &mut ff);
+            ff_state = [0, 0];
             publish_battery(&app, &shared, &mut battery, None);
             continue;
         }
 
-        let gamepad = gilrs
-            .gamepads()
-            .find(|(_, pad)| pad.is_connected())
-            .map(|(_, pad)| pad);
+        let found = gilrs.gamepads().find(|(_, pad)| pad.is_connected());
+        let gamepad_id = found.as_ref().map(|(id, _)| *id);
+        let gamepad = found.map(|(_, pad)| pad);
         if gamepad.is_some() != pad_connected {
             pad_connected = gamepad.is_some();
             battery_due = true;
@@ -3737,6 +3748,74 @@ async fn gamepad_loop(app: AppHandle, shared: Arc<Shared>) {
             let next = gamepad.as_ref().map(sample_battery);
             publish_battery(&app, &shared, &mut battery, next);
         }
+
+        // 游戏震动回放：手柄拔掉立刻停；数值有变化才重建力反馈效果。
+        let rumble = *shared.pad_rumble.lock().unwrap();
+        if gamepad_id.is_none() {
+            stop_rumble(&shared, &mut ff);
+            ff_state = [0, 0];
+        } else if rumble != ff_state && ff_at.elapsed() >= Duration::from_millis(50) {
+            ff_at = Instant::now();
+            ff_state = rumble;
+            apply_rumble(&mut gilrs, gamepad_id, rumble, &mut ff);
+        }
+    }
+}
+
+/// 停掉正在播放的震动，并清掉待回放的状态。
+fn stop_rumble(shared: &Shared, ff: &mut Option<gilrs::ff::Effect>) {
+    if let Some(effect) = ff.take() {
+        let _ = effect.stop();
+    }
+    *shared.pad_rumble.lock().unwrap() = [0, 0];
+}
+
+/// 用左右马达强度重建一个持续力反馈效果。手柄不支持震动时只记调试日志。
+fn apply_rumble(
+    gilrs: &mut gilrs::Gilrs,
+    gamepad: Option<gilrs::GamepadId>,
+    rumble: [u8; 2],
+    slot: &mut Option<gilrs::ff::Effect>,
+) {
+    use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
+
+    if let Some(effect) = slot.take() {
+        let _ = effect.stop();
+    }
+    let Some(gamepad) = gamepad else { return };
+    if rumble == [0, 0] {
+        return;
+    }
+    // u8 → u16 满量程：0..=255 映射到 0..=65535。
+    let strong = rumble[0] as u16 * 257;
+    let weak = rumble[1] as u16 * 257;
+    let duration = Ticks::from_ms(200);
+    let mut builder = EffectBuilder::new();
+    builder
+        .add_effect(BaseEffect {
+            kind: BaseEffectType::Strong { magnitude: strong },
+            scheduling: Replay {
+                play_for: duration,
+                ..Default::default()
+            },
+            envelope: Default::default(),
+        })
+        .add_effect(BaseEffect {
+            kind: BaseEffectType::Weak { magnitude: weak },
+            scheduling: Replay {
+                play_for: duration,
+                ..Default::default()
+            },
+            envelope: Default::default(),
+        })
+        .gamepads(&[gamepad])
+        .repeat(Repeat::Infinitely);
+    match builder.finish(gilrs) {
+        Ok(effect) => match effect.play() {
+            Ok(()) => *slot = Some(effect),
+            Err(error) => tracing::debug!(%error, "手柄震动播放失败"),
+        },
+        Err(error) => tracing::debug!(%error, "手柄不支持震动"),
     }
 }
 
@@ -5593,6 +5672,10 @@ async fn handle_view_binary(app: &AppHandle, shared: &Arc<Shared>, data: &[u8]) 
                         },
                     );
                 }
+                Message::PadRumble(rumble) => {
+                    // 被控端游戏刚改了马达强度；手柄循环下一帧会回放到物理手柄。
+                    *shared.pad_rumble.lock().unwrap() = [rumble.left, rumble.right];
+                }
                 Message::InputStatus(status) => {
                     // 只在状态变化时由被控端上报；前端据此弹提示并显示常驻警告。
                     if status.uipi {
@@ -6536,6 +6619,7 @@ fn main() {
         files: StdMutex::new(files::Hub::default()),
         clipboard_on: AtomicBool::new(clipboard_on),
         pad_battery: StdMutex::new(None),
+        pad_rumble: StdMutex::new([0, 0]),
         wall: StdMutex::new(wall::Hub::default()),
         group: StdMutex::new(group::Hub::default()),
         next_group: AtomicU64::new(0),

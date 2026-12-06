@@ -58,6 +58,11 @@ pub const INPUT_UIPI: &str = "input.uipi";
 /// 被控端只有在 ViGEmBus 驱动可用时才会声明；主控端据此决定是否把手柄
 /// 状态发给它。
 pub const INPUT_GAMEPAD: &str = "input.gamepad";
+/// 被控端把游戏震动回传给主控端（`pad.rumble`）。
+///
+/// 与 [`INPUT_GAMEPAD`] 一样，被控端只有 ViGEmBus 可用时才声明；主控端还
+/// 需要自己声明，握手取交集后才发送。
+pub const INPUT_RUMBLE: &str = "input.rumble";
 /// 远程重启/关机。
 pub const POWER: &str = "power";
 /// 远程开机（Wake-on-LAN）。
@@ -118,6 +123,7 @@ pub const CURRENT: &[&str] = &[
     INPUT_SAS,
     INPUT_UIPI,
     INPUT_GAMEPAD,
+    INPUT_RUMBLE,
     POWER,
     WOL,
     WALL,
@@ -388,6 +394,14 @@ mod tests {
         let current = Capabilities::current();
         assert!(current.contains(INPUT_SAS));
         assert!(current.contains(INPUT_UIPI));
+    }
+
+    #[test]
+    fn gamepad_rumble_is_not_baseline() {
+        // 震动回传依赖新消息 `pad.rumble`，老主控端解析不了，不能进基线。
+        assert!(!Capabilities::legacy().contains(INPUT_RUMBLE));
+        assert!(Capabilities::current().contains(INPUT_RUMBLE));
+        assert!(Capabilities::current().contains(INPUT_GAMEPAD));
     }
 
     #[test]

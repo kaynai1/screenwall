@@ -56,6 +56,8 @@ pub enum Message {
     AudioVolumeGet(AudioVolumeGet),
     #[serde(rename = "input")]
     Input(InputBatch),
+    #[serde(rename = "pad.rumble")]
+    PadRumble(PadRumble),
     #[serde(rename = "sas")]
     SecureAttention(SecureAttention),
     #[serde(rename = "sas.ok")]
@@ -442,6 +444,18 @@ pub enum InputEvent {
 }
 
 /// 手柄按钮位图，布局与 `XINPUT_GAMEPAD.wButtons` 一致。
+/// 被控端游戏震动回传：ViGEmBus 通知里的左右马达强度。
+///
+/// 只在双方都声明 `input.rumble` 时发送；老主控端收到未知消息会解析失败，
+/// 所以必须走能力门控。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PadRumble {
+    /// 左马达（低频）0–255。
+    pub left: u8,
+    /// 右马达（高频）0–255。
+    pub right: u8,
+}
+
 pub mod pad {
     pub const UP: u16 = 0x0001;
     pub const DOWN: u16 = 0x0002;
@@ -1061,6 +1075,18 @@ mod tests {
         let text = msg.to_json();
         assert!(text.contains("\"k\":\"pad\""), "{text}");
         assert!(text.contains("\"triggers\":[255,12]"), "{text}");
+        assert_eq!(Message::parse(&text).unwrap(), msg);
+    }
+
+    #[test]
+    fn pad_rumble_roundtrip() {
+        let msg = Message::PadRumble(PadRumble {
+            left: 200,
+            right: 12,
+        });
+        let text = msg.to_json();
+        assert!(text.contains("\"t\":\"pad.rumble\""), "{text}");
+        assert!(text.contains("\"left\":200"), "{text}");
         assert_eq!(Message::parse(&text).unwrap(), msg);
     }
 

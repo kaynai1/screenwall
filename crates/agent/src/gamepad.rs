@@ -18,6 +18,8 @@ use vigem_client::{Client, TargetId, XButtons, XGamepad, Xbox360Wired};
 static AVAILABLE: OnceLock<bool> = OnceLock::new();
 /// 当前虚拟手柄；`None` = 还没创建。
 static SINK: OnceLock<Mutex<Option<Xbox360Wired<Client>>>> = OnceLock::new();
+/// 游戏写入虚拟手柄的震动状态：(左马达, 右马达, 自上次取走后是否变化)。
+static RUMBLE: OnceLock<Mutex<([u8; 2], bool)>> = OnceLock::new();
 
 fn sink() -> &'static Mutex<Option<Xbox360Wired<Client>>> {
     SINK.get_or_init(|| Mutex::new(None))
@@ -26,6 +28,39 @@ fn sink() -> &'static Mutex<Option<Xbox360Wired<Client>>> {
 fn lock() -> MutexGuard<'static, Option<Xbox360Wired<Client>>> {
     // 输入线程里一旦中毒就没有恢复的意义，直接放弃这次注入。
     sink().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn rumble_slot() -> MutexGuard<'static, ([u8; 2], bool)> {
+    RUMBLE
+        .get_or_init(|| Mutex::new(([0, 0], false)))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 取走上一次通知以来的震动变化；没变化返回 `None`。
+///
+/// 会话循环按 30Hz 轮询，只有游戏真的改了马达强度才会发消息。
+pub fn take_rumble() -> Option<[u8; 2]> {
+    let mut state = rumble_slot();
+    if state.1 {
+        state.1 = false;
+        Some(state.0)
+    } else {
+        None
+    }
+}
+
+/// 当前震动强度；新会话握手时补发一次，避免游戏一直保持同一强度时主控端收不到。
+pub fn current_rumble() -> [u8; 2] {
+    rumble_slot().0
+}
+
+fn record_rumble(left: u8, right: u8) {
+    let mut state = rumble_slot();
+    if state.0 != [left, right] {
+        state.0 = [left, right];
+        state.1 = true;
+    }
 }
 
 /// ViGEmBus 驱动可用时才声明手柄能力。
@@ -75,6 +110,16 @@ fn ensure() -> anyhow::Result<()> {
     }
     if !ready {
         anyhow::bail!("虚拟手柄未就绪");
+    }
+    // 游戏通过 XInputSetState 写震动，ViGEmBus 用通知把左右马达强度送回来。
+    // 拿不到通知不影响按键，只是这次没有震动回传。
+    match target.request_notification() {
+        Ok(notification) => {
+            notification.spawn_thread(|_, note| {
+                record_rumble(note.large_motor, note.small_motor);
+            });
+        }
+        Err(error) => tracing::debug!(%error, "虚拟手柄震动通知不可用"),
     }
     tracing::info!("虚拟手柄已插入（ViGEmBus Xbox 360）");
     *slot = Some(target);
@@ -141,5 +186,71 @@ mod tests {
         }
         update(pad::A | pad::START, [12000, -12000, 0, 0], [255, 0]).expect("第一帧注入");
         release();
+    }
+
+    /// 震动回传闭环：游戏侧 XInputSetState → ViGEmBus 通知 → `take_rumble`。
+    ///
+    /// 先用 packet number 的变化认出虚拟手柄所在的 XInput 槽位，避免误震真实手柄。
+    #[test]
+    #[ignore = "需要安装 ViGEmBus 驱动"]
+    fn virtual_pad_reports_rumble() {
+        use windows::Win32::UI::Input::XboxController::{
+            XInputGetState, XInputSetState, XINPUT_STATE, XINPUT_VIBRATION,
+        };
+
+        if !available() {
+            eprintln!("ViGEmBus 不可用，跳过");
+            return;
+        }
+        update(0, [0; 4], [0, 0]).expect("插入虚拟手柄");
+        std::thread::sleep(Duration::from_millis(200));
+
+        let mut before = [0u32; 4];
+        for slot in 0..4u32 {
+            let mut state = XINPUT_STATE::default();
+            if unsafe { XInputGetState(slot, &mut state) } == 0 {
+                before[slot as usize] = state.dwPacketNumber;
+            }
+        }
+
+        update(pad::A, [0; 4], [0, 0]).expect("推一帧按键");
+        let mut virtual_slot = None;
+        for _ in 0..20 {
+            for slot in 0..4u32 {
+                let mut state = XINPUT_STATE::default();
+                if unsafe { XInputGetState(slot, &mut state) } == 0
+                    && state.dwPacketNumber != before[slot as usize]
+                {
+                    virtual_slot = Some(slot);
+                }
+            }
+            if virtual_slot.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let slot = virtual_slot.expect("未找到虚拟手柄的 XInput 槽位");
+
+        while take_rumble().is_some() {}
+        let vibration = XINPUT_VIBRATION {
+            wLeftMotorSpeed: 30_000,
+            wRightMotorSpeed: 15_000,
+        };
+        let result = unsafe { XInputSetState(slot, &vibration) };
+        assert_eq!(result, 0, "XInputSetState 失败：{result}");
+
+        let mut got = None;
+        for _ in 0..40 {
+            if let Some(value) = take_rumble() {
+                if value != [0, 0] {
+                    got = Some(value);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = unsafe { XInputSetState(slot, &XINPUT_VIBRATION::default()) };
+        release();
+        assert!(got.is_some(), "没有收到虚拟手柄的震动通知");
     }
 }

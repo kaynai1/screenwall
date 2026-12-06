@@ -133,14 +133,18 @@ Agent 回复 `error` 后以对应关闭码断开：
 | `file.directory` | 整目录递归下载 |
 | `file.sha256` | `file.done.sha256` 端到端校验 |
 | `clipboard.text` | 文本剪贴板双向同步 |
+| `clipboard.image` | 图片剪贴板双向同步（base64 PNG） |
+| `input.gamepad` | 手柄输入（`InputEvent::Pad`） |
+| `input.rumble` | 游戏震动回传（`pad.rumble`） |
 | `input.sas` | Ctrl+Alt+Del 请求（`sas` / `sas.ok`） |
 | `input.uipi` | UIPI 输入拦截状态上报（`input.status`） |
 | `power` | 远程重启/关机 |
 | `wol` | 远程开机 |
 | `wall` | 屏幕墙只读会话 |
 
-基线（`BASELINE`，对端未声明 `caps` 时假定具备）**不包含** `audio.aec`、`input.sas`、
-`input.uipi` 三项；它们是后续新增能力，只在本端 `CURRENT` 里出现。
+基线（`BASELINE`，对端未声明 `caps` 时假定具备）**不包含** `audio.aec`、`clipboard.image`、
+`input.gamepad`、`input.rumble`、`input.sas`、`input.uipi`；它们是后续新增能力，只在本端
+`CURRENT` 里出现。
 
 ## 3. 状态与连通性
 
@@ -379,6 +383,7 @@ Agent 会把 `fps` 夹到 ≤2、`maxWidth` 夹到 ≤480，并忽略输入、�
 | `wheel` | `delta`: [水平, 垂直]，一格 120 | |
 | `key` | `scan`: Windows 扫描码；`down`；`ext`: 是否扩展键 | 不区分字符，布局由被控端决定 |
 | `text` | `text`: 字符串 | 以 `KEYEVENTF_UNICODE` 直接注入，支持中文 |
+| `pad` | `buttons`: u16 XInput 位图；`axes`: [LX, LY, RX, RY]（i16）；`triggers`: [LT, RT]（u8） | 整帧覆盖虚拟手柄；双方需协商 `input.gamepad` |
 | `releaseAll` | 无 | 立即松开所有已按下的键鼠 |
 
 ### 6.3 语义约定
@@ -425,6 +430,22 @@ Agent 会把 `fps` 夹到 ≤2、`maxWidth` 夹到 ≤480，并忽略输入、�
 - 只在双方都声明 `input.uipi` 时发送；状态翻转时发一次，持续拦截每 10 秒重报一次，恢复时发 `uipi: false`
 - 主控端收到后提示「被控端有提权窗口，需要以管理员身份运行被控端」
 - UIPI 是系统安全边界：普通权限 Agent 控制不了提权窗口，只能通过以管理员运行或安装为服务解决
+
+### 6.7 手柄与震动回传
+
+手柄状态由主控端发 `input` 批次里的 `pad` 事件，字段见 6.2。被控端用 ViGEmBus
+把整帧状态写进一只虚拟 Xbox 360 手柄；没装驱动时不声明 `input.gamepad`。
+
+游戏通过 XInput 写震动时，被控端把左右马达强度回传：
+
+```json
+{ "t": "pad.rumble", "left": 200, "right": 12 }
+```
+
+- 只在双方都声明 `input.rumble` 时发送；被控端没装 ViGEmBus 或旧主控端不声明时完全不发
+- 强度是 XInput 的 0–255；被控端 30 Hz 轮询，只有数值变化才发，新会话补发一次当前值
+- 主控端桌面用 `gilrs` 力反馈回放到实体手柄，网页端用 `Gamepad.vibrationActuator`；
+  没有马达、浏览器不支持或手柄驱动不报力反馈时静默忽略
 
 ## 7. 文件传输
 

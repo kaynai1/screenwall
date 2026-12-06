@@ -525,12 +525,42 @@ export default function ControlPage({
     };
     canvas?.addEventListener("wheel", onWheelNative, { passive: false });
 
+    // 被控端游戏震动 → 浏览器手柄马达；不支持 vibrationActuator 的设备静默跳过。
+    let lastRumbleAt = 0;
+    const goRumble = (left: number, right: number) => {
+      const actuator = firstGamepad()?.vibrationActuator;
+      if (!actuator) return;
+      try {
+        if (left === 0 && right === 0) {
+          void actuator.reset().catch(() => {});
+          return;
+        }
+        const now = performance.now();
+        if (now - lastRumbleAt < 50) return;
+        lastRumbleAt = now;
+        void actuator
+          .playEffect("dual-rumble", {
+            duration: 150,
+            strongMagnitude: left / 255,
+            weakMagnitude: right / 255,
+          })
+          .catch(() => {});
+      } catch {
+        // 个别浏览器只是占位实现，忽略即可。
+      }
+    };
+
     const off = viewer.subscribe({
       onOpen: () => {
         setPhase("waiting");
         const caps = ["clipboard.text"];
         // 只有浏览器提供 Gamepad API 时才声明手柄能力，老浏览器不会误开。
-        if (typeof navigator.getGamepads === "function") caps.push("input.gamepad");
+        if (typeof navigator.getGamepads === "function") {
+          caps.push("input.gamepad");
+          // 有震动马达的浏览器实现（主要是 Chrome/Edge）才会真的播；
+          // 没有 actuator 时只是忽略回传，不影响按键。
+          caps.push("input.rumble");
+        }
         viewer.sendJson({
           t: "hello",
           proto: 1,
@@ -625,6 +655,12 @@ export default function ControlPage({
           case "pong": {
             const sent = Number(message.ts ?? 0);
             if (sent) rttRef.current = Math.max(0, Date.now() - sent);
+            break;
+          }
+          case "pad.rumble": {
+            const left = Math.max(0, Math.min(255, Number(message.left ?? 0)));
+            const right = Math.max(0, Math.min(255, Number(message.right ?? 0)));
+            goRumble(left, right);
             break;
           }
           case "clipboard": {
@@ -850,6 +886,7 @@ export default function ControlPage({
       if (audioIdRef.current) viewer.sendJson({ t: "audio.unsub", id: audioIdRef.current });
       audioPlayerRef.current?.dispose();
       audioPlayerRef.current = null;
+      void firstGamepad()?.vibrationActuator?.reset().catch(() => {});
       viewer.sendJson({ t: "input", events: [{ k: "releaseAll" }] });
       remoteFiles.dispose();
       viewer.closeSession();
