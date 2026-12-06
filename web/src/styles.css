@@ -1062,6 +1062,51 @@ textarea {
   bottom: calc(74px + env(safe-area-inset-bottom));
   z-index: 7;
   display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* 修饰键与快捷键：两行各自横向滚动，不把软键盘顶得太高。 */
+.kbd-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.kbd-row {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.kbd-row::-webkit-scrollbar {
+  display: none;
+}
+
+.kbd-chip {
+  flex: none;
+  padding: 7px 12px;
+  border: none;
+  border-radius: 8px;
+  background: rgba(28, 28, 30, 0.92);
+  color: #fff;
+  font-size: 12px;
+  white-space: nowrap;
+  min-width: 40px;
+}
+
+.kbd-chip.is-on {
+  background: var(--accent);
+}
+
+.kbd-chip.is-shortcut {
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(235, 235, 245, 0.88);
+}
+
+.kbd-input-row {
+  display: flex;
   align-items: center;
   gap: 8px;
 }

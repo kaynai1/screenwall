@@ -210,6 +210,16 @@ function readTouchMode(): TouchMode {
     return "absolute";
   }
 }
+
+/** 手机键盘没有的修饰键：先点亮再按下一个键，等价于按住它按那个键。 */
+const MODIFIERS = [
+  { key: "ctrl", label: "Ctrl", scan: 0x1d, ext: false },
+  { key: "alt", label: "Alt", scan: 0x38, ext: false },
+  { key: "shift", label: "Shift", scan: 0x2a, ext: false },
+  { key: "win", label: "Win", scan: 0x5b, ext: true },
+] as const;
+type ModKey = (typeof MODIFIERS)[number]["key"];
+
 function readOptions(): StreamOptions {
   try {
     const text = localStorage.getItem(OPTIONS_KEY);
@@ -326,6 +336,8 @@ export default function ControlPage({
   const [actual, setActual] = useState<{ w: number; h: number; fps: number; codec: string } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
+  /** 已锁定的修饰键；按完下一个键自动释放。 */
+  const [mods, setMods] = useState<ModKey[]>([]);
   const [fullscreen, setFullscreen] = useState(false);
   /** 右下角悬浮菜单：触控板模式、显示器、声音、断开。 */
   const [panelOpen, setPanelOpen] = useState(false);
@@ -1419,10 +1431,51 @@ export default function ControlPage({
 
   // ---------------------------------------------------------------- 软键盘
 
+  /** 按一次键，前面按顺序按下修饰键、后面反序松开。 */
+  function sendCombo(scan: number, ext: boolean, use: ModKey[]) {
+    const batcher = batcherRef.current;
+    if (!batcher || phaseRef.current !== "streaming") return;
+    for (const mod of use) {
+      const info = MODIFIERS.find((item) => item.key === mod);
+      if (info) batcher.push({ k: "key", scan: info.scan, down: true, ext: info.ext });
+    }
+    batcher.push({ k: "key", scan, down: true, ext });
+    batcher.push({ k: "key", scan, down: false, ext });
+    for (const mod of [...use].reverse()) {
+      const info = MODIFIERS.find((item) => item.key === mod);
+      if (info) batcher.push({ k: "key", scan: info.scan, down: false, ext: info.ext });
+    }
+    batcher.flush();
+  }
+
+  /** 键盘面板里的按键：带上当前锁定的修饰键，按完自动释放。 */
+  function tapKey(scan: number, ext = false) {
+    const latched = mods;
+    sendCombo(scan, ext, latched);
+    if (latched.length) setMods([]);
+  }
+
+  function toggleMod(key: ModKey) {
+    setMods((current) =>
+      current.includes(key) ? current.filter((item) => item !== key) : [...current, key],
+    );
+  }
+
   function onBeforeInput(event: React.FormEvent<HTMLTextAreaElement>) {
     const native = event.nativeEvent as InputEvent;
     if (native.inputType === "insertText" && native.data) {
       event.preventDefault();
+      // 锁定了修饰键时，单个字母/数字按物理键发送：手机键盘打不出 Ctrl+C 这类组合。
+      if (mods.length > 0 && /^[0-9a-zA-Z]$/.test(native.data)) {
+        const code = /^[0-9]$/.test(native.data)
+          ? `Digit${native.data}`
+          : `Key${native.data.toUpperCase()}`;
+        const mapping = SCAN_CODES[code];
+        if (mapping) {
+          tapKey(mapping.scan, mapping.ext);
+          return;
+        }
+      }
       batcherRef.current?.push({ k: "text", text: native.data });
       batcherRef.current?.flush();
     } else if (native.inputType === "deleteContentBackward") {
@@ -1449,9 +1502,13 @@ export default function ControlPage({
     setKeyboardOpen((current) => {
       const next = !current;
       if (next) {
-        // 软键盘和虚拟手柄都占屏幕底部，同时开容易互相压住。
+        // 软键盘、虚拟手柄和文件面板都占屏幕底部，同时开容易互相压住。
         setVirtualPad(false);
+        setFilesOpen(false);
         window.setTimeout(() => inputRef.current?.focus(), 30);
+      } else {
+        // 收起时清掉锁定的修饰键，下次打开从干净状态开始。
+        setMods([]);
       }
       return next;
     });
@@ -1911,21 +1968,142 @@ export default function ControlPage({
 
       {keyboardOpen && (
         <div className="keyboard-dock">
-          <textarea
-            ref={inputRef}
-            rows={1}
-            className="keyboard-input"
-            placeholder="在这里输入，实时发送到远端…"
-            onBeforeInput={onBeforeInput}
-            onCompositionEnd={sendComposition}
-            onChange={() => {}}
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-          />
-          <button type="button" className="ghost-btn" onClick={() => setKeyboardOpen(false)}>
-            收起
-          </button>
+          <div className="kbd-tools">
+            <div className="kbd-row">
+              {MODIFIERS.map((item) => (
+                <button
+                  type="button"
+                  key={item.key}
+                  className={`kbd-chip ${mods.includes(item.key) ? "is-on" : ""}`}
+                  onPointerDown={(event) => event.preventDefault()}
+                  onClick={() => toggleMod(item.key)}
+                  aria-pressed={mods.includes(item.key)}
+                  title={`${item.label}：点亮后按下一个键，例如 ${item.label}+Tab`}
+                >
+                  {item.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="kbd-chip"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => tapKey(SCAN_CODES.Tab.scan, SCAN_CODES.Tab.ext)}
+              >
+                Tab
+              </button>
+              <button
+                type="button"
+                className="kbd-chip"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => tapKey(SCAN_CODES.Delete.scan, SCAN_CODES.Delete.ext)}
+              >
+                Del
+              </button>
+              <button
+                type="button"
+                className="kbd-chip"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => tapKey(SCAN_CODES.ArrowLeft.scan, SCAN_CODES.ArrowLeft.ext)}
+                aria-label="左方向键"
+              >
+                ←
+              </button>
+              <button
+                type="button"
+                className="kbd-chip"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => tapKey(SCAN_CODES.ArrowUp.scan, SCAN_CODES.ArrowUp.ext)}
+                aria-label="上方向键"
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                className="kbd-chip"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => tapKey(SCAN_CODES.ArrowDown.scan, SCAN_CODES.ArrowDown.ext)}
+                aria-label="下方向键"
+              >
+                ↓
+              </button>
+              <button
+                type="button"
+                className="kbd-chip"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => tapKey(SCAN_CODES.ArrowRight.scan, SCAN_CODES.ArrowRight.ext)}
+                aria-label="右方向键"
+              >
+                →
+              </button>
+            </div>
+            <div className="kbd-row">
+              <button
+                type="button"
+                className="kbd-chip is-shortcut"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => sendCombo(SCAN_CODES.KeyC.scan, SCAN_CODES.KeyC.ext, ["ctrl"])}
+              >
+                复制
+              </button>
+              <button
+                type="button"
+                className="kbd-chip is-shortcut"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => sendCombo(SCAN_CODES.KeyV.scan, SCAN_CODES.KeyV.ext, ["ctrl"])}
+              >
+                粘贴
+              </button>
+              <button
+                type="button"
+                className="kbd-chip is-shortcut"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => sendCombo(SCAN_CODES.KeyA.scan, SCAN_CODES.KeyA.ext, ["ctrl"])}
+              >
+                全选
+              </button>
+              <button
+                type="button"
+                className="kbd-chip is-shortcut"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => sendCombo(SCAN_CODES.KeyZ.scan, SCAN_CODES.KeyZ.ext, ["ctrl"])}
+              >
+                撤销
+              </button>
+              <button
+                type="button"
+                className="kbd-chip is-shortcut"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => sendCombo(SCAN_CODES.Tab.scan, SCAN_CODES.Tab.ext, ["alt"])}
+              >
+                Alt+Tab
+              </button>
+              <button
+                type="button"
+                className="kbd-chip is-shortcut"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => sendCombo(SCAN_CODES.KeyD.scan, SCAN_CODES.KeyD.ext, ["win"])}
+              >
+                显示桌面
+              </button>
+            </div>
+          </div>
+          <div className="kbd-input-row">
+            <textarea
+              ref={inputRef}
+              rows={1}
+              className="keyboard-input"
+              placeholder="在这里输入，实时发送到远端…"
+              onBeforeInput={onBeforeInput}
+              onCompositionEnd={sendComposition}
+              onChange={() => {}}
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+            />
+            <button type="button" className="ghost-btn" onClick={toggleKeyboard}>
+              收起
+            </button>
+          </div>
         </div>
       )}
 
