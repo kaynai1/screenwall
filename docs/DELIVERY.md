@@ -574,3 +574,11 @@ sidecar 模式下：
 | 网页修饰键 | 软键盘面板新增 Ctrl / Alt / Shift / Win 锁存：点亮后发下一个键时按顺序按下修饰键、反序松开并自动取消；补 Tab / Del / 方向键与复制、粘贴、全选、撤销、Alt+Tab、Win+D；锁存时软键盘输入的单个字母/数字改为按物理扫描码发送 |
 | 会话录制 | 桌面控制页工具条录制按钮：`canvas.captureStream(30)` + `MediaRecorder` 编 WebM（VP9 → VP8），每 2 秒一块 base64 经 `recording_append` 追加到 `%USERPROFILE%\Videos\ScreenWall\Session-*.webm`（单块 ≤16 MiB，停止时 `sync_all`）；`send_control_input_impl` 同时把键鼠事件写进同名 `.inputs.jsonl`；录制中按钮红色闪烁 + `mm:ss` 计时，离开控制页/断开自动收尾 |
 | 移植说明 | 以上功能基于 v0.2.22 主线重新合入（`port/0.2.22`），与上游的 H.264 能力协商、WebRTC P2P、自动画质调节、可拖拽工具条、网页声音/文件/多显示器并存；上游已有的网页声音、文件传输与多显示器不再重复实现 |
+
+## v0.2.24（2026-12-07）：手柄读取后端与全屏工具条修复
+
+| 项目 | 内容 |
+| --- | --- |
+| 手柄读数为零 | `crates/client/Cargo.toml` 的 `gilrs` 改为 `default-features = false, features = ["xinput"]`：WGI 后端要求窗口获得焦点才更新状态，部分虚拟/老手柄在 WGI 下只报零，导致「管理 → 手柄」能看到设备但实时输入全是 0；XInput 轮询不受焦点影响，实体 Xbox / XInput 兼容与常见虚拟手柄均可正常读取，电量与 ff 继续可用 |
+| 全屏工具条遮挡 | 桌面控制页 `body.is-immersive` 状态下工具条默认收成「工具」小胶囊（单击展开、⌄ 收起）；长按 320ms 或拖左侧把手可移动，`clampDock` 限制在窗口内，位置与收起状态存 `localStorage["screenwall.client.dock"]`；窗口模式保持原样 |
+| 诊断页说明 | 「管理 → 手柄」页顶部注明是只读页面：需要按实体手柄观察灯和数值，点页面图标不会发送输入 |
