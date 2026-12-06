@@ -774,6 +774,8 @@ struct Shared {
     files: StdMutex<files::Hub>,
     /// 剪贴板同步开关（运行中立即生效）。
     clipboard_on: AtomicBool,
+    /// 主控端物理手柄的电量（本地读取，不经过协议）；没有手柄或没开会话时为 `None`。
+    pad_battery: StdMutex<Option<PadBattery>>,
     /// 屏幕墙缩略图会话。
     wall: StdMutex<wall::Hub>,
     /// 群控广播会话。
@@ -3654,7 +3656,7 @@ async fn clipboard_loop(shared: Arc<Shared>) {
 
 /// 主控端手柄：把本机物理手柄采样成协议 `Pad` 事件，被控端通过 ViGEmBus
 /// 变成一只 Xbox 360 手柄。只在双方协商出 `input.gamepad` 时发送。
-async fn gamepad_loop(shared: Arc<Shared>) {
+async fn gamepad_loop(app: AppHandle, shared: Arc<Shared>) {
     let mut gilrs = match gilrs::Gilrs::new() {
         Ok(gilrs) => gilrs,
         Err(error) => {
@@ -3667,6 +3669,11 @@ async fn gamepad_loop(shared: Arc<Shared>) {
     // 上一次发出的状态；None 表示还没发过。
     let mut last_sent: Option<PadState> = None;
     let mut session_seen = 0u32;
+    // 电量变化慢，30 秒读一次就够；插拔或换会话时立即重读。
+    let mut battery: Option<PadBattery> = None;
+    let mut battery_due = true;
+    let mut battery_at = Instant::now();
+    let mut pad_connected = false;
 
     loop {
         ticker.tick().await;
@@ -3677,41 +3684,75 @@ async fn gamepad_loop(shared: Arc<Shared>) {
         let Some(control) = control else {
             session_seen = 0;
             last_sent = None;
+            battery_due = true;
+            publish_battery(&app, &shared, &mut battery, None);
             continue;
         };
         if session_seen != control.session {
             // 换会话：新会话还没收到我们的手柄状态，重新同步一次。
             session_seen = control.session;
             last_sent = None;
+            battery_due = true;
         }
         let allowed = control
             .peer_caps
             .as_ref()
             .is_some_and(|caps| caps.contains(INPUT_GAMEPAD));
         if !allowed {
+            publish_battery(&app, &shared, &mut battery, None);
             continue;
         }
 
-        let state = match gilrs.gamepads().find(|(_, pad)| pad.is_connected()) {
-            Some((_, gamepad)) => sample_pad(&gamepad),
+        let gamepad = gilrs
+            .gamepads()
+            .find(|(_, pad)| pad.is_connected())
+            .map(|(_, pad)| pad);
+        if gamepad.is_some() != pad_connected {
+            pad_connected = gamepad.is_some();
+            battery_due = true;
+        }
+
+        let state = match gamepad.as_ref() {
+            Some(gamepad) => sample_pad(gamepad),
             // 手柄拔掉：发一帧全零，避免被控端按键卡住。
             None => PadState::default(),
         };
-        if last_sent == Some(state) {
-            continue;
+        if last_sent != Some(state) {
+            last_sent = Some(state);
+            if let Some(out) = control_out(&shared, control.session).await {
+                let batch = InputBatch {
+                    events: vec![InputEvent::Pad {
+                        buttons: state.buttons,
+                        axes: state.axes,
+                        triggers: state.triggers,
+                    }],
+                };
+                let _ = send_tunnel_json(&out, control.session, &Message::Input(batch));
+            }
         }
-        last_sent = Some(state);
-        if let Some(out) = control_out(&shared, control.session).await {
-            let batch = InputBatch {
-                events: vec![InputEvent::Pad {
-                    buttons: state.buttons,
-                    axes: state.axes,
-                    triggers: state.triggers,
-                }],
-            };
-            let _ = send_tunnel_json(&out, control.session, &Message::Input(batch));
+
+        if battery_due || battery_at.elapsed() >= Duration::from_secs(30) {
+            battery_due = false;
+            battery_at = Instant::now();
+            let next = gamepad.as_ref().map(sample_battery);
+            publish_battery(&app, &shared, &mut battery, next);
         }
     }
+}
+
+/// 电量只在变化时写缓存并发事件，避免每帧都惊动界面。
+fn publish_battery(
+    app: &AppHandle,
+    shared: &Shared,
+    last: &mut Option<PadBattery>,
+    next: Option<PadBattery>,
+) {
+    if *last == next {
+        return;
+    }
+    *last = next.clone();
+    *shared.pad_battery.lock().unwrap() = next.clone();
+    let _ = app.emit("pad-battery", next);
 }
 
 /// 一帧手柄状态，用来判重。
@@ -3729,6 +3770,37 @@ impl Default for PadState {
             axes: [0; 4],
             triggers: [0; 2],
         }
+    }
+}
+
+/// 主控端物理手柄电量。只用于本机界面显示，不经过协议。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PadBattery {
+    connected: bool,
+    /// `wired` / `charging` / `discharging` / `charged` / `unknown`
+    status: String,
+    /// 0–100；驱动不提供时为 `None`。
+    level: Option<u8>,
+    name: Option<String>,
+}
+
+/// WGI 后端对有电池的手柄会给出百分比；有线手柄直接返回 `Wired`。
+fn sample_battery(gamepad: &gilrs::Gamepad<'_>) -> PadBattery {
+    use gilrs::PowerInfo;
+
+    let (status, level) = match gamepad.power_info() {
+        PowerInfo::Wired => ("wired", None),
+        PowerInfo::Charging(level) => ("charging", Some(level)),
+        PowerInfo::Discharging(level) => ("discharging", Some(level)),
+        PowerInfo::Charged => ("charged", None),
+        PowerInfo::Unknown => ("unknown", None),
+    };
+    PadBattery {
+        connected: true,
+        status: status.to_string(),
+        level,
+        name: Some(gamepad.name().to_string()),
     }
 }
 
@@ -4217,6 +4289,12 @@ async fn get_auto_quality(shared: State<'_, Arc<Shared>>) -> Result<bool, String
     Ok(shared.auto_quality.load(Ordering::Relaxed))
 }
 
+/// 控制页打开时先取一次当前手柄电量，之后靠 `pad-battery` 事件更新。
+#[tauri::command]
+async fn get_pad_battery(shared: State<'_, Arc<Shared>>) -> Result<Option<PadBattery>, String> {
+    Ok(shared.pad_battery.lock().unwrap().clone())
+}
+
 /// 本机作为被控端时，用户对「请求控制」弹窗的答复。
 #[tauri::command]
 fn answer_control_request(
@@ -4579,8 +4657,9 @@ fn spawn_tasks(app: AppHandle, shared: Arc<Shared>) {
         handle.abort();
     }
     let pad_shared = shared.clone();
+    let pad_app = app.clone();
     let pad_task = tauri::async_runtime::spawn(async move {
-        gamepad_loop(pad_shared).await;
+        gamepad_loop(pad_app, pad_shared).await;
     });
     shared.tasks.lock().unwrap().pad = Some(pad_task);
 
@@ -6456,6 +6535,7 @@ fn main() {
         remember_authorized: AtomicBool::new(remember_authorized),
         files: StdMutex::new(files::Hub::default()),
         clipboard_on: AtomicBool::new(clipboard_on),
+        pad_battery: StdMutex::new(None),
         wall: StdMutex::new(wall::Hub::default()),
         group: StdMutex::new(group::Hub::default()),
         next_group: AtomicU64::new(0),
@@ -6585,6 +6665,7 @@ fn main() {
             delete_device,
             set_auto_quality,
             get_auto_quality,
+            get_pad_battery,
             get_connection_quality,
             get_control_info,
             get_clipboard_sync,

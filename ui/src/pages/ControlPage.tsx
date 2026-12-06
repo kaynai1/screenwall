@@ -12,6 +12,11 @@ import {
 import {
   Activity,
   AlertCircle,
+  Battery,
+  BatteryCharging,
+  BatteryFull,
+  BatteryMedium,
+  BatteryWarning,
   Camera,
   ChevronLeft,
   Clipboard,
@@ -27,6 +32,7 @@ import {
   MoreHorizontal,
   MousePointer2,
   PanelRight,
+  Plug,
   PowerOff,
   RefreshCw,
   RotateCcw,
@@ -41,6 +47,7 @@ import {
   getClipboardSync,
   getConnectionQuality,
   getControlInfo,
+  getPadBattery,
   getRemoteVolume,
   setClipboardSync as saveClipboardSync,
   isTauri,
@@ -77,12 +84,14 @@ import {
   subscribeControlStats,
   subscribeControlVolume,
   subscribeControlVolumeError,
+  subscribePadBattery,
   type AudioSource,
   type ConnectionQuality,
   type ControlFrameEvent,
   type ControlReconnectOutcome,
   type ControlStats,
   type InputEvent,
+  type PadBattery,
   type PowerAction,
   type ReconnectProgress,
   type RemoteDisplay,
@@ -469,6 +478,9 @@ export default function ControlPage({
   const [autoQuality, setAutoQuality] = useState(true);
   // 会话累计质量（丢帧/丢包/重连），由 control-stats 推送。
   const [quality, setQuality] = useState<ConnectionQuality | null>(null);
+  // 主控端物理手柄电量：本地读取，只在桌面客户端有值。
+  const [padBattery, setPadBattery] = useState<PadBattery | null>(null);
+  const padLowNotifiedRef = useRef(false);
   const [qualityOpen, setQualityOpen] = useState(false);
   const healthMenuRef = useRef<HTMLDivElement | null>(null);
   // 断线自动重连：`null` 表示没有在重连；`failed` 表示 5 次都失败，等用户点重试。
@@ -631,6 +643,37 @@ export default function ControlPage({
     document.body.classList.toggle("is-immersive", fullscreen);
     return () => document.body.classList.remove("is-immersive");
   }, [fullscreen]);
+  // 手柄电量是主控端本地状态，与会话订阅无关：页面挂着就取一次并持续监听。
+  useEffect(() => {
+    let alive = true;
+    const apply = (battery: PadBattery | null) => {
+      if (alive) setPadBattery(battery);
+    };
+    const off = subscribePadBattery(apply);
+    void getPadBattery()
+      .then(apply)
+      .catch(() => {});
+    return () => {
+      alive = false;
+      off();
+    };
+  }, []);
+
+  // 低电量只提醒一次；电量回到安全范围后重新允许提醒。
+  useEffect(() => {
+    if (!padBattery?.connected) {
+      padLowNotifiedRef.current = false;
+      return;
+    }
+    const low =
+      padBattery.status === "discharging" && (padBattery.level ?? 100) <= 15;
+    if (low && !padLowNotifiedRef.current) {
+      padLowNotifiedRef.current = true;
+      notify(`手柄电量低（${padBattery.level ?? 0}%），建议接上充电`, "info");
+    } else if (!low) {
+      padLowNotifiedRef.current = false;
+    }
+  }, [padBattery, notify]);
 
   // 背景偏好按本机记忆，换设备或重开应用都保持。
   useEffect(() => {
@@ -1693,6 +1736,21 @@ export default function ControlPage({
   const measuredLatency = live && rttMs !== null ? rttMs : device.latency;
   const latency = measuredLatency ?? 0;
   const latencyKnown = measuredLatency !== undefined;
+  const padLow =
+    padBattery?.status === "discharging" && (padBattery.level ?? 100) <= 15;
+  const padBatteryText = !padBattery?.connected
+    ? ""
+    : padBattery.status === "wired"
+      ? "有线"
+      : padBattery.status === "charged"
+        ? "已充满"
+        : padBattery.status === "unknown" || padBattery.level === null
+          ? padBattery.status === "charging"
+            ? "充电中"
+            : "未知"
+          : padBattery.status === "charging"
+            ? `充电 ${padBattery.level}%`
+            : `${padBattery.level}%`;
   const fpsTop = live && frameStats.fps > 0 ? String(frameStats.fps) : "—";
   const fpsDetail = live && frameStats.fps > 0 ? `${frameStats.fps} FPS` : "—";
   const bandwidthText =
@@ -2212,6 +2270,45 @@ export default function ControlPage({
             <span>码率</span>
             <strong>{bandwidthText}</strong>
           </div>
+          {padBattery?.connected && (
+            <>
+              <span className="ctrl-metric-sep is-pad" aria-hidden="true" />
+              <div
+                className={`ctrl-metric is-pad ${padLow ? "is-warn" : ""}`}
+                title={`${padBattery.name ?? "手柄"} · ${padBatteryText}`}
+              >
+                <span>手柄</span>
+                {padBattery.status === "wired" ? (
+                  <Plug size={13} strokeWidth={1.75} aria-hidden="true" />
+                ) : padBattery.status === "charging" ? (
+                  <BatteryCharging
+                    size={14}
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                ) : padBattery.status === "charged" ? (
+                  <BatteryFull size={14} strokeWidth={1.75} aria-hidden="true" />
+                ) : padBattery.status === "discharging" ? (
+                  padLow ? (
+                    <BatteryWarning
+                      size={14}
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <BatteryMedium
+                      size={14}
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  )
+                ) : (
+                  <Battery size={14} strokeWidth={1.75} aria-hidden="true" />
+                )}
+                <strong>{padBatteryText}</strong>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="ctrl-tb-actions">

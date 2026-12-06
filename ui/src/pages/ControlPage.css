@@ -120,6 +120,21 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* 手柄电量：图标和百分比并排；低电量转警示色。 */
+.ctrl-metric.is-pad {
+  gap: 4px;
+}
+
+.ctrl-metric.is-pad svg {
+  align-self: center;
+  color: var(--text-3);
+}
+
+.ctrl-metric.is-pad.is-warn strong,
+.ctrl-metric.is-pad.is-warn svg {
+  color: var(--warn);
+}
+
 .ctrl-metric-sep {
   flex: none;
   width: 3px;
@@ -1125,7 +1140,9 @@
 
   /* 窄屏顶栏只保留延迟与 FPS。 */
   .ctrl-metric.is-bandwidth,
-  .ctrl-metric-sep.is-last {
+  .ctrl-metric.is-pad,
+  .ctrl-metric-sep.is-last,
+  .ctrl-metric-sep.is-pad {
     display: none;
   }
 

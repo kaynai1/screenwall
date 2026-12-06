@@ -6,7 +6,7 @@ import type {
   DirectFirewallState,
   DirectState,
 } from "./types";
-import { mockAccount, mockDevices } from "./mock";
+import { mockAccount, mockDevices, mockPadBattery } from "./mock";
 
 export const isTauri =
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -90,6 +90,17 @@ export type ControlStateEvent = {
   height: number | null;
   fps: number | null;
   codec: string | null;
+};
+
+/**
+ * 主控端物理手柄的电量。电量在主控端本地读取，不经过协议，所以只有桌面客户端有。
+ * 被控端虚拟手柄永远是有线 Xbox 360，这个状态和远端无关。
+ */
+export type PadBattery = {
+  connected: boolean;
+  status: "wired" | "charging" | "discharging" | "charged" | "unknown";
+  level: number | null;
+  name: string | null;
 };
 
 /** 握手完成时下发的双方能力交集；比控制页的订阅可能更早到达。 */
@@ -744,6 +755,37 @@ export function subscribeControlCaps(
   let unlisten: UnlistenFn | null = null;
   let disposed = false;
   listen<ControlCapsEvent>("control-caps", (event) =>
+    handler(event.payload),
+  )
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}
+
+/**
+ * 取当前手柄电量。控制页挂载时先读一次，之后靠 `pad-battery` 事件更新。
+ * 没有手柄或当前会话不接受手柄时返回 `null`。
+ */
+export async function getPadBattery(): Promise<PadBattery | null> {
+  if (isTauri) return invoke<PadBattery | null>("get_pad_battery");
+  // 浏览器演示模式没有真实手柄，给一个固定样例方便看界面。
+  await delay(120);
+  return mockPadBattery;
+}
+
+export function subscribePadBattery(
+  handler: (battery: PadBattery | null) => void,
+): () => void {
+  if (!isTauri) return () => {};
+  let unlisten: UnlistenFn | null = null;
+  let disposed = false;
+  listen<PadBattery | null>("pad-battery", (event) =>
     handler(event.payload),
   )
     .then((fn) => {

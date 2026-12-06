@@ -1,4 +1,13 @@
+import type { PadBattery } from "./api";
 import type { AccountView, DeviceView } from "./types";
+
+/** 浏览器演示模式用的手柄电量样例；真实客户端由后端读取。 */
+export const mockPadBattery: PadBattery = {
+  connected: true,
+  status: "discharging",
+  level: 78,
+  name: "Xbox 无线控制器",
+};
 
 const now = Date.now();
 
