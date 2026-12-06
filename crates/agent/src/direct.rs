@@ -14,7 +14,7 @@ use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use screenwall_proto::cloud::TUNNEL_MAX_PAYLOAD;
 use screenwall_proto::{
-    codes, DisplayList, Limits, Message, PeerInfo, Welcome, PROTO_VERSION,
+    codes, Capabilities, DisplayList, Limits, Message, PeerInfo, Welcome, PROTO_VERSION,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};

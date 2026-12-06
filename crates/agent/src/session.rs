@@ -8,8 +8,8 @@ use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use screenwall_proto::codes;
 use screenwall_proto::{
-    DisplayList, ErrorMsg, Limits, Message, PeerInfo, Pong, ScreenInfo, Stats, Status,
-    PROTO_VERSION,
+    Capabilities, DisplayList, ErrorMsg, Limits, Message, PeerInfo, Pong, ScreenInfo, Stats,
+    Status, PROTO_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;

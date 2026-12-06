@@ -14,7 +14,7 @@ use screenwall_proto::cloud::{
 };
 use screenwall_proto::{
     codes, encode_frame, ActualAudio, ActualVideo, AudioCodec, AudioStats, AudioSubOk,
-    AudioVolumeOk, ClipboardSync, DisplayList, ErrorMsg, FileAccept, FileCancel,
+    AudioVolumeOk, Capabilities, ClipboardSync, DisplayList, ErrorMsg, FileAccept, FileCancel,
     FileChunk, FileComplete, FileDone, FileGet, FileItem, FileListOk, FileOffer, FileProgress,
     FrameCodec, FrameHeader, FrameType, InputStatus, Limits, Message, PeerInfo, Pong, PowerOk,
     PadRumble, SasMethod, ScreenInfo, SecureAttentionOk, Stats, Status, SubInfo, VideoBitrate,
