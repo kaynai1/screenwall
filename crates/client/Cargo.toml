@@ -30,6 +30,8 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # 主控端物理手柄：轮询 XInput/DInput 手柄，转成协议 `Pad` 事件发给被控端。
-gilrs = "0.11"
+# 手柄后端用 XInput 而不是 gilrs 默认的 WGI：WGI 要求窗口获得焦点才更新状态，
+# 远程游戏时窗口一旦失焦手柄就断，且部分虚拟/老手柄在 WGI 下只报零。
+gilrs = { version = "0.11", default-features = false, features = ["xinput"] }
 # 防火墙规则提权：ShellExecuteW(runas)；窗口圆角：DwmSetWindowAttribute
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm"] }

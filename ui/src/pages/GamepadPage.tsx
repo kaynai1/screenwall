@@ -200,6 +200,8 @@ export default function GamepadPage({ active, notify }: PageProps) {
           <p>
             这里读的是主控端本机手柄。被控端收到的是映射后的 Xbox 360
             输入；网页虚拟触屏手柄固定按 Xbox 布局，不走这些修正。
+            这一页是只读的：请按手柄上的按键或推摇杆，下面的灯和数值会跟着动；
+            点这里的图标不会发送输入。
           </p>
         </div>
         <span className="pad-count">

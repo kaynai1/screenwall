@@ -18,10 +18,12 @@ import {
   BatteryMedium,
   BatteryWarning,
   Camera,
+  ChevronDown,
   ChevronLeft,
   Clipboard,
   FolderUp,
   Gauge,
+  GripVertical,
   KeyRound,
   Keyboard,
   Maximize2,
@@ -286,6 +288,54 @@ function clockText(seconds: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+/**
+ * 全屏时悬浮工具条的位置与收起状态。位置相对视口左上角；
+ * 默认收起成小胶囊，避免挡住被控端右下角的托盘。
+ */
+const DOCK_KEY = "screenwall.client.dock";
+type DockPosition = { x: number; y: number };
+type DockState = { position: DockPosition | null; collapsed: boolean };
+
+function readDock(): DockState {
+  try {
+    const raw = localStorage.getItem(DOCK_KEY);
+    if (!raw) return { position: null, collapsed: true };
+    const value = JSON.parse(raw) as {
+      x?: unknown;
+      y?: unknown;
+      collapsed?: unknown;
+    };
+    const position =
+      typeof value.x === "number" && typeof value.y === "number"
+        ? { x: value.x, y: value.y }
+        : null;
+    return { position, collapsed: value.collapsed !== false };
+  } catch {
+    return { position: null, collapsed: true };
+  }
+}
+
+function saveDock(position: DockPosition | null, collapsed: boolean): void {
+  try {
+    if (position) localStorage.setItem(DOCK_KEY, JSON.stringify({ ...position, collapsed }));
+    else localStorage.setItem(DOCK_KEY, JSON.stringify({ collapsed }));
+  } catch {
+    // 隐私模式下存不下，只影响下次启动的默认位置。
+  }
+}
+
+/** 把工具条限制在视口内，避免旋转屏幕或改窗口大小后拖不回来。 */
+function clampDock(position: DockPosition, element: HTMLElement | null): DockPosition {
+  const width = element?.offsetWidth ?? 220;
+  const height = element?.offsetHeight ?? 44;
+  const maxX = Math.max(4, window.innerWidth - width - 4);
+  const maxY = Math.max(4, window.innerHeight - height - 4);
+  return {
+    x: Math.min(Math.max(4, position.x), maxX),
+    y: Math.min(Math.max(4, position.y), maxY),
+  };
+}
+
 const QUALITY_OPTIONS = [
   { quality: 50, label: "流畅" },
   { quality: 65, label: "均衡" },
@@ -463,6 +513,24 @@ export default function ControlPage({
     useState<StreamQuality>(readStreamOptions);
   const [displays, setDisplays] = useState<RemoteDisplay[]>([]);
   const [fullscreen, setFullscreen] = useState(false);
+  // 全屏工具条：可拖动、可收起，默认收起，避免盖住被控端右下角托盘。
+  const [initialDock] = useState(readDock);
+  const [dockPosition, setDockPosition] = useState<DockPosition | null>(
+    initialDock.position,
+  );
+  const [dockCollapsed, setDockCollapsed] = useState(initialDock.collapsed);
+  const [dockDragging, setDockDragging] = useState(false);
+  const dockRef = useRef<HTMLDivElement | null>(null);
+  const dockPositionRef = useRef(dockPosition);
+  dockPositionRef.current = dockPosition;
+  const dockLongPress = useRef(0);
+  const dockDrag = useRef<{
+    dx: number;
+    dy: number;
+    moving: boolean;
+    pointerId: number;
+  } | null>(null);
+  const suppressDockClick = useRef(false);
   const [sideOpen, setSideOpen] = useState(true);
   const [stageTone, setStageTone] = useState<StageTone>(readStageTone);
   const [fitMode, setFitMode] = useState<FitMode>(readFitMode);
@@ -698,6 +766,17 @@ export default function ControlPage({
     document.body.classList.toggle("is-immersive", fullscreen);
     return () => document.body.classList.remove("is-immersive");
   }, [fullscreen]);
+
+  // 窗口大小变化后把工具条拉回视口内，避免拖到边缘后再也点不到。
+  useEffect(() => {
+    if (!fullscreen || !dockPosition) return;
+    const onResize = () =>
+      setDockPosition((current) =>
+        current ? clampDock(current, dockRef.current) : current,
+      );
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [fullscreen, dockPosition]);
   // 手柄电量是主控端本地状态，与会话订阅无关：页面挂着就取一次并持续监听。
   useEffect(() => {
     let alive = true;
@@ -2233,6 +2312,82 @@ export default function ControlPage({
     }
   }
 
+  // ---------------------------------------------------------------- 全屏工具条
+
+  // 只有全屏时工具条才悬浮并可收起；窗口内仍是一条完整的底栏。
+  const dockFolded = fullscreen && dockCollapsed;
+
+  function beginDockDrag() {
+    const drag = dockDrag.current;
+    const element = dockRef.current;
+    if (!drag || !element) return;
+    drag.moving = true;
+    setDockDragging(true);
+    try {
+      element.setPointerCapture(drag.pointerId);
+    } catch {
+      // 少数环境不支持指针捕获：拖到窗口外会停住，窗口内照常拖。
+    }
+  }
+
+  function onDockPointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (!fullscreen || event.button !== 0) return;
+    const target = event.target as HTMLElement;
+    const grip = target.closest(".ctrl-dock-grip") !== null;
+    // 展开状态按到按钮就走按钮自己的点击；收起胶囊和拖动把手可以拖。
+    if (!dockCollapsed && !grip && target.closest("button, a, input")) return;
+    const element = dockRef.current;
+    if (!element) return;
+    const rect = element.getBoundingClientRect();
+    dockDrag.current = {
+      dx: event.clientX - rect.left,
+      dy: event.clientY - rect.top,
+      moving: false,
+      pointerId: event.pointerId,
+    };
+    window.clearTimeout(dockLongPress.current);
+    if (grip) {
+      beginDockDrag();
+    } else {
+      // 长按 320ms 进入拖动；短按仍然是展开/收起。
+      dockLongPress.current = window.setTimeout(beginDockDrag, 320);
+    }
+  }
+
+  function onDockPointerMove(event: React.PointerEvent<HTMLDivElement>) {
+    const drag = dockDrag.current;
+    if (!drag?.moving) return;
+    event.preventDefault();
+    const next = clampDock(
+      { x: event.clientX - drag.dx, y: event.clientY - drag.dy },
+      dockRef.current,
+    );
+    // 同步写 ref：快速拖完立刻松手时，pointerup 可能早于下一次渲染。
+    dockPositionRef.current = next;
+    setDockPosition(next);
+  }
+
+  function endDockDrag() {
+    window.clearTimeout(dockLongPress.current);
+    const drag = dockDrag.current;
+    dockDrag.current = null;
+    if (!drag?.moving) return;
+    setDockDragging(false);
+    // 拖动结束后不要再触发一次收起/展开。
+    suppressDockClick.current = true;
+    window.setTimeout(() => {
+      suppressDockClick.current = false;
+    }, 0);
+    saveDock(dockPositionRef.current, dockCollapsed);
+  }
+
+  function toggleDockCollapsed() {
+    if (suppressDockClick.current) return;
+    const next = !dockCollapsed;
+    setDockCollapsed(next);
+    saveDock(dockPositionRef.current, next);
+  }
+
   async function applyStreamOptions(patch: Partial<StreamQuality>) {
     const previous = streamOptionsRef.current;
     const next: StreamQuality = { ...previous, ...patch };
@@ -3176,10 +3331,61 @@ export default function ControlPage({
             </div>
           </div>
 
-          <div className="ctrl-dock" role="toolbar" aria-label="远程操作">
-            <button
-              type="button"
-              className={`ctrl-dock-btn ${keyboardOn ? "is-on" : ""}`}
+          <div
+            ref={dockRef}
+            className={`ctrl-dock ${dockFolded ? "is-collapsed" : ""} ${
+              dockDragging ? "is-dragging" : ""
+            }`}
+            role="toolbar"
+            aria-label="远程操作"
+            style={
+              fullscreen && dockPosition
+                ? {
+                    left: dockPosition.x,
+                    top: dockPosition.y,
+                    right: "auto",
+                    bottom: "auto",
+                  }
+                : undefined
+            }
+            onPointerDown={onDockPointerDown}
+            onPointerMove={onDockPointerMove}
+            onPointerUp={endDockDrag}
+            onPointerCancel={endDockDrag}
+          >
+            {dockFolded ? (
+              <div
+                className="ctrl-dock-pill"
+                role="button"
+                tabIndex={0}
+                title="单击展开工具栏，长按拖动"
+                aria-label="展开工具栏"
+                onClick={toggleDockCollapsed}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    toggleDockCollapsed();
+                  }
+                }}
+              >
+                <GripVertical size={16} strokeWidth={1.75} />
+                <span>工具</span>
+              </div>
+            ) : (
+              <>
+                {fullscreen && (
+                  <button
+                    type="button"
+                    className="ctrl-dock-btn ctrl-dock-grip"
+                    title="拖动工具栏（也可以长按工具栏空白处）"
+                    aria-label="拖动工具栏"
+                  >
+                    <GripVertical size={16} strokeWidth={1.75} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`ctrl-dock-btn ${keyboardOn ? "is-on" : ""}`}
               disabled={offline}
               onClick={toggleKeyboard}
               title="键盘控制"
@@ -3292,6 +3498,19 @@ export default function ControlPage({
               )}
               <span className="ctrl-dock-label">全屏</span>
             </button>
+                {fullscreen && (
+                  <button
+                    type="button"
+                    className="ctrl-dock-btn ctrl-dock-close"
+                    onClick={toggleDockCollapsed}
+                    title="收起工具栏"
+                    aria-label="收起工具栏"
+                  >
+                    <ChevronDown size={16} strokeWidth={1.75} />
+                  </button>
+                )}
+              </>
+            )}
           </div>
         </main>
 
