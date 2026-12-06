@@ -739,9 +739,269 @@ textarea {
   background: rgba(255, 255, 255, 0.12);
 }
 
+.dock-btn.is-on {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+}
+
 .dock-key {
   font-size: 15px;
   line-height: 20px;
+}
+
+/* ---------------------------------------------------------------- 虚拟手柄 */
+
+/* 整层不拦截触摸：只有手柄按键接收事件，空白处仍然操作远端鼠标。 */
+.vpad {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.vpad-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(28, 28, 30, 0.55);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: inherit;
+  font: inherit;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
+.vpad-btn.is-active {
+  background: rgba(255, 255, 255, 0.3);
+  border-color: rgba(255, 255, 255, 0.4);
+  transform: scale(0.96);
+}
+
+.vpad-shoulders {
+  position: absolute;
+  top: calc(72px + env(safe-area-inset-top));
+  display: flex;
+  gap: 8px;
+}
+
+.vpad-shoulders.is-left {
+  left: calc(14px + env(safe-area-inset-left));
+}
+
+.vpad-shoulders.is-right {
+  right: calc(14px + env(safe-area-inset-right));
+}
+
+.vpad-bumper,
+.vpad-trigger {
+  width: 52px;
+  height: 34px;
+  border-radius: 10px;
+  letter-spacing: 0.04em;
+}
+
+.vpad-trigger {
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.vpad-cluster {
+  position: absolute;
+  bottom: calc(78px + env(safe-area-inset-bottom));
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.vpad-cluster.is-left {
+  left: calc(16px + env(safe-area-inset-left));
+}
+
+.vpad-cluster.is-right {
+  right: calc(16px + env(safe-area-inset-right));
+}
+
+.vpad-stick {
+  position: relative;
+  width: 118px;
+  height: 118px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 40%, rgba(255, 255, 255, 0.1), rgba(28, 28, 30, 0.42));
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  pointer-events: auto;
+  touch-action: none;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
+}
+
+.vpad-knob {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 54px;
+  height: 54px;
+  margin: -27px 0 0 -27px;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  border-radius: 50%;
+  background: rgba(235, 235, 245, 0.28);
+  pointer-events: none;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.vpad-dpad {
+  position: relative;
+  display: grid;
+  width: 108px;
+  height: 108px;
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(3, 1fr);
+  gap: 2px;
+  pointer-events: auto;
+}
+
+.vpad-dpad-key {
+  border-radius: 9px;
+  font-size: 11px;
+}
+
+.vpad-dpad-key.is-up {
+  grid-area: 1 / 2;
+}
+
+.vpad-dpad-key.is-left {
+  grid-area: 2 / 1;
+}
+
+.vpad-dpad-key.is-right {
+  grid-area: 2 / 3;
+}
+
+.vpad-dpad-key.is-down {
+  grid-area: 3 / 2;
+}
+
+.vpad-face {
+  position: relative;
+  width: 152px;
+  height: 152px;
+  pointer-events: none;
+}
+
+.vpad-face-key {
+  position: absolute;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  font-size: 16px;
+}
+
+.vpad-face-key.is-y {
+  left: calc(50% - 24px);
+  top: 0;
+  color: #e3b341;
+}
+
+.vpad-face-key.is-x {
+  left: 0;
+  top: calc(50% - 24px);
+  color: #79c0ff;
+}
+
+.vpad-face-key.is-b {
+  right: 0;
+  top: calc(50% - 24px);
+  color: #ff7b72;
+}
+
+.vpad-face-key.is-a {
+  left: calc(50% - 24px);
+  bottom: 0;
+  color: #7ee787;
+}
+
+.vpad-center {
+  position: absolute;
+  top: calc(72px + env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 10px;
+}
+
+.vpad-small {
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 999px;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+}
+
+/* 竖屏 / 窄屏：左右簇改成上下叠放，避免和对面挤在一起。 */
+@media (max-width: 560px) {
+  .vpad-cluster {
+    flex-direction: column-reverse;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .vpad-stick {
+    width: 96px;
+    height: 96px;
+  }
+
+  .vpad-knob {
+    width: 44px;
+    height: 44px;
+    margin: -22px 0 0 -22px;
+  }
+
+  .vpad-dpad {
+    width: 88px;
+    height: 88px;
+  }
+
+  .vpad-face {
+    width: 124px;
+    height: 124px;
+  }
+
+  .vpad-face-key {
+    width: 40px;
+    height: 40px;
+    font-size: 14px;
+  }
+
+  .vpad-face-key.is-y {
+    left: calc(50% - 20px);
+  }
+
+  .vpad-face-key.is-x,
+  .vpad-face-key.is-b {
+    top: calc(50% - 20px);
+  }
+
+  .vpad-face-key.is-a {
+    left: calc(50% - 20px);
+  }
+
+  .vpad-bumper,
+  .vpad-trigger {
+    width: 46px;
+    height: 30px;
+  }
 }
 
 .quality-sheet {

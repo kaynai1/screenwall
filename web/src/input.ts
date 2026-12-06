@@ -6,17 +6,24 @@
 
 export type ScanMapping = { scan: number; ext: boolean };
 
+/** 一帧完整的手柄状态；被控端收到后整帧覆盖虚拟手柄。 */
+export type PadFrame = {
+  buttons: number;
+  axes: [number, number, number, number];
+  triggers: [number, number];
+};
+
 export type InputEvent =
   | { k: "move"; abs?: [number, number]; rel?: [number, number] }
   | { k: "button"; button: "left" | "right" | "middle"; down: boolean; abs?: [number, number] }
   | { k: "wheel"; delta: [number, number] }
   | { k: "key"; scan: number; down: boolean; ext?: boolean }
   | { k: "text"; text: string }
-  | { k: "pad"; buttons: number; axes: [number, number, number, number]; triggers: [number, number] }
+  | ({ k: "pad" } & PadFrame)
   | { k: "releaseAll" };
 
 /** 手柄按钮位图，与 `XINPUT_GAMEPAD.wButtons` 一致（见 crates/proto）。 */
-const PAD = {
+export const PAD = {
   A: 0x1000,
   B: 0x2000,
   X: 0x4000,
@@ -56,7 +63,7 @@ const GAMEPAD_BUTTONS: Array<[number, number]> = [
 const AXIS_DEADZONE = 0.08;
 
 /** 摇杆 -1..1 → i16；死区内归零，避免虚拟手柄自己漂移。 */
-function axisValue(value: number, invert = false): number {
+export function axisValue(value: number, invert = false): number {
   const normalized = invert ? -value : value;
   if (!Number.isFinite(normalized) || Math.abs(normalized) < AXIS_DEADZONE) return 0;
   const clamped = Math.max(-1, Math.min(1, normalized));
@@ -247,9 +254,10 @@ export class InputBatcher {
   }
 
   push(event: InputEvent): void {
-    if (event.k === "move" && this.queue.length > 0) {
+    if ((event.k === "move" || event.k === "pad") && this.queue.length > 0) {
       const last = this.queue[this.queue.length - 1];
-      if (last.k === "move") {
+      // 两种事件都是完整状态：同一批里只保留最后一帧，摇杆拖动不会堆积。
+      if (last.k === event.k) {
         this.queue[this.queue.length - 1] = event;
         this.schedule();
         return;

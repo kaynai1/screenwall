@@ -4,6 +4,7 @@ import {
   ChevronUp,
   Clipboard,
   Download,
+  Gamepad2,
   Gauge,
   GripVertical,
   Keyboard,
@@ -36,12 +37,13 @@ import {
   readGamepad,
   SCAN_CODES,
   wheelNotches,
+  type PadFrame,
 } from "../input";
 import { CODEC_OPUS, CODEC_PCM16, MEDIA_AUDIO, MEDIA_VIDEO, DISPLAY_ALL } from "../protocol";
 import { VideoRenderer } from "../video";
 import { WEB_VERSION } from "../version";
 import FileBrowser from "./FileBrowser";
-
+import VirtualPad from "../components/VirtualPad";
 type Phase = "opening" | "waiting" | "streaming" | "error";
 
 type StreamOptions = { maxWidth: number; fps: number; quality: number; preferH264: boolean };
@@ -206,7 +208,7 @@ function readTouchMode(): TouchMode {
     return "absolute";
   }
 }
-
+const ZERO_PAD: PadFrame = { buttons: 0, axes: [0, 0, 0, 0], triggers: [0, 0] };
 function readOptions(): StreamOptions {
   try {
     const text = localStorage.getItem(OPTIONS_KEY);
@@ -339,8 +341,31 @@ export default function ControlPage({
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const [filesOpen, setFilesOpen] = useState(false);
   const [remoteFiles] = useState(() => new RemoteFiles((message) => viewer.sendJson(message)));
+  // 悬浮工具条：位置可拖、可收起，避免挡住被控端右下角。
+  const [initialDock] = useState(readDock);
+  const [dockPosition, setDockPosition] = useState<DockPosition | null>(initialDock.position);
+  const [dockCollapsed, setDockCollapsed] = useState(initialDock.collapsed);
+  const dockRef = useRef<HTMLDivElement | null>(null);
+  const dockDrag = useRef<{
+    dx: number;
+    dy: number;
+    startX: number;
+    startY: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressDockClick = useRef(false);
+  const dockPositionRef = useRef(dockPosition);
+  dockPositionRef.current = dockPosition;
+  const [clipboardPanel, setClipboardPanel] = useState(false);
+  const [clipboardDraft, setClipboardDraft] = useState("");
+  /** 虚拟触屏手柄是否展开。 */
+  const [virtualPad, setVirtualPad] = useState(false);
+  const virtualPadRef = useRef(virtualPad);
+  virtualPadRef.current = virtualPad;
   /** `welcome` 里协商出来的能力，手柄等可选输入按它开闸。 */
   const capsRef = useRef<string[]>([]);
+  /** 最近一次同步过的剪贴板文本，自动轮询看到同一内容时不再回传。 */
+  const lastClipRef = useRef("");
 
   const optionsRef = useRef(options);
   optionsRef.current = options;
@@ -821,6 +846,12 @@ export default function ControlPage({
     const padTick = () => {
       padRaf = window.requestAnimationFrame(padTick);
       if (phaseRef.current !== "streaming" || !capsRef.current.includes("input.gamepad")) return;
+      // 虚拟手柄展开时由触摸接管，实体手柄的状态不再覆盖它。
+      // 收起后清空快照，下一次轮询会把实体手柄的当前状态重新发一遍。
+      if (virtualPadRef.current) {
+        lastPad = "";
+        return;
+      }
       const pad = firstGamepad();
       if (!pad) {
         if (lastPad) {
@@ -1407,7 +1438,11 @@ export default function ControlPage({
   function toggleKeyboard() {
     setKeyboardOpen((current) => {
       const next = !current;
-      if (next) window.setTimeout(() => inputRef.current?.focus(), 30);
+      if (next) {
+        // 软键盘和虚拟手柄都占屏幕底部，同时开容易互相压住。
+        setVirtualPad(false);
+        window.setTimeout(() => inputRef.current?.focus(), 30);
+      }
       return next;
     });
   }
@@ -1601,6 +1636,27 @@ export default function ControlPage({
     }
   }
 
+  /** 虚拟手柄的整帧状态，走 16ms 批处理（同一批只保留最后一帧）。 */
+  function sendPadFrame(frame: PadFrame) {
+    if (!capsRef.current.includes("input.gamepad")) return;
+    batcherRef.current?.push({ k: "pad", ...frame });
+  }
+
+  function toggleVirtualPad() {
+    if (virtualPad) {
+      // 卸载时 VirtualPad 会自己清零，这里只负责收起。
+      setVirtualPad(false);
+      return;
+    }
+    if (!capsRef.current.includes("input.gamepad")) {
+      notify("被控端未安装 ViGEmBus，虚拟手柄不可用");
+      return;
+    }
+    setKeyboardOpen(false);
+    setClipboardPanel(false);
+    setVirtualPad(true);
+  }
+
   const codecLabel = actual?.codec === "h264" ? "H.264" : "MJPEG";
 
   return (
@@ -1645,6 +1701,10 @@ export default function ControlPage({
           </div>
         )}
       </div>
+
+      {virtualPad && phase === "streaming" && (
+        <VirtualPad onFrame={sendPadFrame} onRelease={() => sendPadFrame(ZERO_PAD)} />
+      )}
 
       <header className="control-bar">
         <button type="button" className="icon-btn" onClick={onBack} aria-label="返回">
@@ -1764,6 +1824,15 @@ export default function ControlPage({
             <button type="button" className="dock-btn" onClick={toggleKeyboard}>
               <Keyboard size={20} />
               <span>键盘</span>
+            </button>
+            <button
+              type="button"
+              className={`dock-btn ${virtualPad ? "is-on" : ""}`}
+              onClick={toggleVirtualPad}
+              title="虚拟手柄（被控端需安装 ViGEmBus）"
+            >
+              <Gamepad2 size={20} />
+              <span>手柄</span>
             </button>
             <button type="button" className="dock-btn" onClick={pasteFromLocal} title="把本机剪贴板同步到被控端并粘贴">
               <Clipboard size={20} />
