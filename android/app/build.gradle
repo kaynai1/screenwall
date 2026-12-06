@@ -11,7 +11,7 @@ android {
         applicationId "com.screenwall.android"
         minSdk 24
         targetSdk 34
-        versionCode 222
+        versionCode 223
         versionName "0.2.23"
     }
 
