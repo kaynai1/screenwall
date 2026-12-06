@@ -6,12 +6,19 @@
 
 export type ScanMapping = { scan: number; ext: boolean };
 
-/** 一帧完整的手柄状态；被控端收到后整帧覆盖虚拟手柄。 */
+/** 一帧完整的手柄状态；被控端收到后整帧覆盖对应序号的虚拟手柄。 */
 export type PadFrame = {
+  /** 虚拟手柄序号 0..=3（XInput 上限四只）。 */
+  pad: number;
   buttons: number;
   axes: [number, number, number, number];
   triggers: [number, number];
 };
+
+/** 一只中位手柄（所有键松开、摇杆回中）。 */
+export function zeroPad(pad = 0): PadFrame {
+  return { pad, buttons: 0, axes: [0, 0, 0, 0], triggers: [0, 0] };
+}
 
 export type InputEvent =
   | { k: "move"; abs?: [number, number]; rel?: [number, number] }
@@ -70,8 +77,8 @@ export function axisValue(value: number, invert = false): number {
   return Math.round(clamped * 32767);
 }
 
-/** 把浏览器手柄转成一帧协议状态；对端会整帧覆盖虚拟手柄。 */
-export function readGamepad(pad: Gamepad): InputEvent {
+/** 把浏览器手柄转成一帧协议状态；对端会整帧覆盖对应序号的虚拟手柄。 */
+export function readGamepad(pad: Gamepad, slot = pad.index): InputEvent {
   let buttons = 0;
   for (const [index, bit] of GAMEPAD_BUTTONS) {
     if (pad.buttons[index]?.pressed) buttons |= bit;
@@ -84,6 +91,8 @@ export function readGamepad(pad: Gamepad): InputEvent {
   };
   return {
     k: "pad",
+    // 浏览器把最多四只手柄放在固定序号上，正好对应 XInput 的 0..=3。
+    pad: Math.max(0, Math.min(3, slot)),
     buttons,
     // XInput 的 Y 轴向上为正，浏览器标准布局向下为正，所以要反过来。
     axes: [
@@ -254,10 +263,14 @@ export class InputBatcher {
   }
 
   push(event: InputEvent): void {
-    if ((event.k === "move" || event.k === "pad") && this.queue.length > 0) {
+    if (this.queue.length > 0) {
       const last = this.queue[this.queue.length - 1];
       // 两种事件都是完整状态：同一批里只保留最后一帧，摇杆拖动不会堆积。
-      if (last.k === event.k) {
+      // 手柄必须同序号才能合并，否则多只手柄的帧会互相覆盖。
+      const mergeable =
+        (last.k === "move" && event.k === "move") ||
+        (last.k === "pad" && event.k === "pad" && last.pad === event.pad);
+      if (mergeable) {
         this.queue[this.queue.length - 1] = event;
         this.schedule();
         return;

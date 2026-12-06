@@ -511,13 +511,14 @@ fn apply(
             }
         }
         InputEvent::Pad {
+            pad,
             buttons,
             axes,
             triggers,
         } => {
             // 手柄走 ViGEmBus，不进 SendInput，也不影响 UIPI 统计。
-            if let Err(error) = crate::gamepad::update(*buttons, *axes, *triggers) {
-                tracing::debug!(%error, "手柄状态注入失败");
+            if let Err(error) = crate::gamepad::update(*pad, *buttons, *axes, *triggers) {
+                tracing::debug!(pad, %error, "手柄状态注入失败");
             }
         }
         InputEvent::ReleaseAll => {

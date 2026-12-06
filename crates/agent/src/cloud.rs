@@ -638,9 +638,19 @@ async fn session_task(
     }
     // 新会话补发一次当前震动：游戏可能一直保持着同一强度，没有新的变化通知。
     if agreed.contains(INPUT_RUMBLE) {
-        let [left, right] = crate::gamepad::current_rumble();
-        if left != 0 || right != 0 {
-            send_message(&session, &out, &Message::PadRumble(PadRumble { left, right }));
+        for pad in 0..screenwall_proto::messages::pad::MAX_PADS {
+            let [left, right] = crate::gamepad::current_rumble(pad as u8);
+            if left != 0 || right != 0 {
+                send_message(
+                    &session,
+                    &out,
+                    &Message::PadRumble(PadRumble {
+                        pad: pad as u8,
+                        left,
+                        right,
+                    }),
+                );
+            }
         }
     }
 
@@ -684,8 +694,12 @@ async fn session_task(
             }
             _ = rumble_tick.tick() => {
                 if report_rumble {
-                    if let Some([left, right]) = crate::gamepad::take_rumble() {
-                        if !send_message(&session, &out, &Message::PadRumble(PadRumble { left, right })) {
+                    while let Some((pad, [left, right])) = crate::gamepad::take_rumble() {
+                        if !send_message(
+                            &session,
+                            &out,
+                            &Message::PadRumble(PadRumble { pad, left, right }),
+                        ) {
                             break;
                         }
                     }

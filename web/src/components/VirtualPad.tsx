@@ -16,7 +16,8 @@ type Props = {
   onRelease: () => void;
 };
 
-const ZERO_FRAME: PadFrame = { buttons: 0, axes: [0, 0, 0, 0], triggers: [0, 0] };
+/** 屏幕手柄固定控制第 0 只虚拟手柄。 */
+const ZERO_FRAME: PadFrame = { pad: 0, buttons: 0, axes: [0, 0, 0, 0], triggers: [0, 0] };
 
 function HoldKey({
   label,
@@ -167,6 +168,7 @@ export default function VirtualPad({ onFrame, onRelease }: Props) {
   const emit = () => {
     const current = frame.current;
     onFrameRef.current({
+      pad: current.pad,
       buttons: current.buttons,
       axes: [...current.axes],
       triggers: [...current.triggers],

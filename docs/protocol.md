@@ -383,7 +383,7 @@ Agent 会把 `fps` 夹到 ≤2、`maxWidth` 夹到 ≤480，并忽略输入、�
 | `wheel` | `delta`: [水平, 垂直]，一格 120 | |
 | `key` | `scan`: Windows 扫描码；`down`；`ext`: 是否扩展键 | 不区分字符，布局由被控端决定 |
 | `text` | `text`: 字符串 | 以 `KEYEVENTF_UNICODE` 直接注入，支持中文 |
-| `pad` | `buttons`: u16 XInput 位图；`axes`: [LX, LY, RX, RY]（i16）；`triggers`: [LT, RT]（u8） | 整帧覆盖虚拟手柄；双方需协商 `input.gamepad` |
+| `pad` | `pad`: 0..=3（缺省 0）；`buttons`: u16 XInput 位图；`axes`: [LX, LY, RX, RY]（i16）；`triggers`: [LT, RT]（u8） | 整帧覆盖对应序号的虚拟手柄，最多四只；双方需协商 `input.gamepad` |
 | `releaseAll` | 无 | 立即松开所有已按下的键鼠 |
 
 ### 6.3 语义约定
@@ -433,18 +433,20 @@ Agent 会把 `fps` 夹到 ≤2、`maxWidth` 夹到 ≤480，并忽略输入、�
 
 ### 6.7 手柄与震动回传
 
-手柄状态由主控端发 `input` 批次里的 `pad` 事件，字段见 6.2。被控端用 ViGEmBus
-把整帧状态写进一只虚拟 Xbox 360 手柄；没装驱动时不声明 `input.gamepad`。
+手柄状态由主控端发 `input` 批次里的 `pad` 事件，字段见 6.2。每帧带一个
+`pad` 序号（0..=3，缺省 0），被控端用 ViGEmBus 为每个序号虚拟一只 Xbox 360
+手柄，最多四只同时在线；旧主控端不带该字段时全部落到第 0 只。没装驱动时
+不声明 `input.gamepad`。
 
-游戏通过 XInput 写震动时，被控端把左右马达强度回传：
+游戏通过 XInput 写震动时，被控端按手柄序号把左右马达强度回传：
 
 ```json
-{ "t": "pad.rumble", "left": 200, "right": 12 }
+{ "t": "pad.rumble", "pad": 0, "left": 200, "right": 12 }
 ```
 
 - 只在双方都声明 `input.rumble` 时发送；被控端没装 ViGEmBus 或旧主控端不声明时完全不发
-- 强度是 XInput 的 0–255；被控端 30 Hz 轮询，只有数值变化才发，新会话补发一次当前值
-- 主控端桌面用 `gilrs` 力反馈回放到实体手柄，网页端用 `Gamepad.vibrationActuator`；
+- 强度是 XInput 的 0–255；被控端 30 Hz 轮询，只有数值变化才发，新会话按序号补发当前值
+- 主控端桌面用 `gilrs` 力反馈回放到对应实体手柄，网页端用对应 `Gamepad.vibrationActuator`；
   没有马达、浏览器不支持或手柄驱动不报力反馈时静默忽略
 
 ## 7. 文件传输

@@ -433,6 +433,10 @@ pub enum InputEvent {
     /// 虚拟成一只 Xbox 360 手柄。主控端按自己的采样率发送，状态不变时可停止发送，
     /// 被控端保留最后一次状态。
     Pad {
+        /// 虚拟手柄序号 `0..=3`，对应被控端的第几只 Xbox 360 手柄。
+        /// 缺省为 0，旧主控端不认这个字段时只会用同一只手柄，不影响兼容。
+        #[serde(default)]
+        pad: u8,
         /// XInput 兼容的按钮位图，见 [`pad`] 里的常量。
         buttons: u16,
         /// 左/右摇杆：`[lx, ly, rx, ry]`，范围 -32768..=32767，向上/向左为负。
@@ -450,6 +454,9 @@ pub enum InputEvent {
 /// 所以必须走能力门控。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PadRumble {
+    /// 虚拟手柄序号 `0..=3`；缺省 0，兼容旧被控端。
+    #[serde(default)]
+    pub pad: u8,
     /// 左马达（低频）0–255。
     pub left: u8,
     /// 右马达（高频）0–255。
@@ -457,6 +464,9 @@ pub struct PadRumble {
 }
 
 pub mod pad {
+    /// XInput 同时支持的手柄数量。
+    pub const MAX_PADS: usize = 4;
+
     pub const UP: u16 = 0x0001;
     pub const DOWN: u16 = 0x0002;
     pub const LEFT: u16 = 0x0004;
@@ -1061,11 +1071,13 @@ mod tests {
         let msg = Message::Input(InputBatch {
             events: vec![
                 InputEvent::Pad {
+                    pad: 0,
                     buttons: pad::A | pad::START,
                     axes: [-16384, 32767, 0, -1],
                     triggers: [255, 12],
                 },
                 InputEvent::Pad {
+                    pad: 1,
                     buttons: 0,
                     axes: [0; 4],
                     triggers: [0, 0],
@@ -1074,18 +1086,39 @@ mod tests {
         });
         let text = msg.to_json();
         assert!(text.contains("\"k\":\"pad\""), "{text}");
+        assert!(text.contains("\"pad\":1"), "{text}");
         assert!(text.contains("\"triggers\":[255,12]"), "{text}");
         assert_eq!(Message::parse(&text).unwrap(), msg);
     }
 
     #[test]
+    fn pad_slot_defaults_to_zero() {
+        // 旧主控端不会带 `pad` 字段，被控端应按第一只手柄处理。
+        let text = r#"{"t":"input","events":[{"k":"pad","buttons":4096,"axes":[0,0,0,0],"triggers":[0,0]}]}"#;
+        let Message::Input(batch) = Message::parse(text).unwrap() else {
+            panic!("应解析为 Input");
+        };
+        assert_eq!(
+            batch.events,
+            vec![InputEvent::Pad {
+                pad: 0,
+                buttons: pad::A,
+                axes: [0; 4],
+                triggers: [0, 0],
+            }]
+        );
+    }
+
+    #[test]
     fn pad_rumble_roundtrip() {
         let msg = Message::PadRumble(PadRumble {
+            pad: 2,
             left: 200,
             right: 12,
         });
         let text = msg.to_json();
         assert!(text.contains("\"t\":\"pad.rumble\""), "{text}");
+        assert!(text.contains("\"pad\":2"), "{text}");
         assert!(text.contains("\"left\":200"), "{text}");
         assert_eq!(Message::parse(&text).unwrap(), msg);
     }

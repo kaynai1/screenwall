@@ -37,6 +37,7 @@ import {
   readGamepad,
   SCAN_CODES,
   wheelNotches,
+  zeroPad,
   type PadFrame,
 } from "../input";
 import { CODEC_OPUS, CODEC_PCM16, MEDIA_AUDIO, MEDIA_VIDEO, DISPLAY_ALL } from "../protocol";
@@ -194,6 +195,7 @@ const DEFAULT_OPTIONS: StreamOptions = {
 /** 被控端的显示器信息（与 `DisplayInfo` 对应）。 */
 type DisplayInfo = { index: number; w: number; h: number; primary: boolean; x?: number; y?: number };
 
+const ZERO_PAD: PadFrame = zeroPad();
 /** 触摸方式：绝对坐标（点哪里去哪里）或触控板（相对移动）。 */
 type TouchMode = "absolute" | "trackpad";
 
@@ -208,7 +210,6 @@ function readTouchMode(): TouchMode {
     return "absolute";
   }
 }
-const ZERO_PAD: PadFrame = { buttons: 0, axes: [0, 0, 0, 0], triggers: [0, 0] };
 function readOptions(): StreamOptions {
   try {
     const text = localStorage.getItem(OPTIONS_KEY);
@@ -550,10 +551,11 @@ export default function ControlPage({
     };
     canvas?.addEventListener("wheel", onWheelNative, { passive: false });
 
-    // 被控端游戏震动 → 浏览器手柄马达；不支持 vibrationActuator 的设备静默跳过。
+    // 被控端游戏震动 → 对应序号的浏览器手柄马达；不支持 vibrationActuator 的设备静默跳过。
     let lastRumbleAt = 0;
-    const goRumble = (left: number, right: number) => {
-      const actuator = firstGamepad()?.vibrationActuator;
+    const goRumble = (pad: number, left: number, right: number) => {
+      const pads = typeof navigator.getGamepads === "function" ? navigator.getGamepads() : [];
+      const actuator = (pads[pad] ?? firstGamepad())?.vibrationActuator;
       if (!actuator) return;
       try {
         if (left === 0 && right === 0) {
@@ -683,9 +685,10 @@ export default function ControlPage({
             break;
           }
           case "pad.rumble": {
+            const pad = Math.max(0, Math.min(3, Number(message.pad ?? 0)));
             const left = Math.max(0, Math.min(255, Number(message.left ?? 0)));
             const right = Math.max(0, Math.min(255, Number(message.right ?? 0)));
-            goRumble(left, right);
+            goRumble(pad, left, right);
             break;
           }
           case "clipboard": {
@@ -841,31 +844,35 @@ export default function ControlPage({
       auto.fine = 0;
     };
     // 手柄：浏览器 Gamepad API 轮询，状态有变化才发（协议是整帧覆盖）。
+    // 最多四只，按浏览器固定序号 pad.index 对应被控端的虚拟手柄序号。
     let padRaf = 0;
-    let lastPad = "";
+    const lastPad = new Map<number, string>();
     const padTick = () => {
       padRaf = window.requestAnimationFrame(padTick);
       if (phaseRef.current !== "streaming" || !capsRef.current.includes("input.gamepad")) return;
       // 虚拟手柄展开时由触摸接管，实体手柄的状态不再覆盖它。
       // 收起后清空快照，下一次轮询会把实体手柄的当前状态重新发一遍。
       if (virtualPadRef.current) {
-        lastPad = "";
+        lastPad.clear();
         return;
       }
-      const pad = firstGamepad();
-      if (!pad) {
-        if (lastPad) {
-          lastPad = "";
-          batcherRef.current?.push({ k: "releaseAll" });
-          batcherRef.current?.flush();
+      const seen = new Set<number>();
+      for (const pad of navigator.getGamepads()) {
+        if (!pad?.connected || pad.index < 0 || pad.index > 3) continue;
+        seen.add(pad.index);
+        const event = readGamepad(pad, pad.index);
+        const key = JSON.stringify(event);
+        if (key !== lastPad.get(pad.index)) {
+          lastPad.set(pad.index, key);
+          batcherRef.current?.push(event);
         }
-        return;
       }
-      const event = readGamepad(pad);
-      const key = JSON.stringify(event);
-      if (key !== lastPad) {
-        lastPad = key;
-        batcherRef.current?.push(event);
+      // 拔掉的手柄补一帧全零，避免被控端按键卡住。
+      for (const index of Array.from(lastPad.keys())) {
+        if (!seen.has(index)) {
+          lastPad.delete(index);
+          batcherRef.current?.push({ k: "pad", ...zeroPad(index) });
+        }
       }
     };
     padRaf = window.requestAnimationFrame(padTick);
@@ -917,8 +924,11 @@ export default function ControlPage({
       if (audioIdRef.current) viewer.sendJson({ t: "audio.unsub", id: audioIdRef.current });
       audioPlayerRef.current?.dispose();
       audioPlayerRef.current = null;
-      void firstGamepad()?.vibrationActuator?.reset().catch(() => {});
-      viewer.sendJson({ t: "input", events: [{ k: "releaseAll" }] });
+      if (typeof navigator.getGamepads === "function") {
+        for (const pad of navigator.getGamepads()) {
+          void pad?.vibrationActuator?.reset().catch(() => {});
+        }
+      }      viewer.sendJson({ t: "input", events: [{ k: "releaseAll" }] });
       remoteFiles.dispose();
       viewer.closeSession();
       renderer.detach();
