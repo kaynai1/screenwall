@@ -557,3 +557,20 @@ sidecar 模式下：
 | 协议实现 | 网页端按 `cloud.rs` 的 8 字节会话帧与 `frame.rs` 的 24 字节媒体帧逐字节解码，输入按 16ms 批量发送 |
 | 安卓 APK | `web/android/`（Capacitor 6 壳，WebView 跑同一份前端）：`npm run build:cap` → `npx cap sync android` → `gradlew assembleDebug`，产物 `app-debug.apk`；壳内页面源 `http://localhost`，登录页手填服务器，Manifest 开 `usesCleartextTraffic` 支持局域网 http/ws |
 | 限制 | 文件下载只支持逐个文件，目录浏览只读、不能批量打包；走账号中转，不参与直连/打洞；切后台可能被系统挂起，恢复后需手动重连；iOS 原生 App 暂不做，用 PWA；APK 需在装有 Android SDK 的机器上按 `docs/web.md` 打包。**已并入 H.264 硬编分支**，被控端与本分支一致时网页端可走 WebCodecs H.264 |
+
+## v0.2.23（2026-12-07）：手柄、网页输入增强、会话录制
+
+| 项目 | 内容 |
+| --- | --- |
+| 手柄远程注入 | 协议新增 `InputEvent::Pad`（XInput 位图 + 四轴两扳机）与能力 `input.gamepad`（只进 `CURRENT`）。被控端 `crates/agent/src/gamepad.rs` 用 ViGEmBus 插入虚拟 Xbox 360 手柄，最多 4 只，按 `pad` 序号各自维护；没装 ViGEmBus 时 `gamepad::restrict()` 从协商结果里去掉能力，主控端不发手柄事件。ViGEmBus 1.21 刚就绪时首次 `update` 可能返回 259，`ensure()` 空推重试。`ReleaseAll` 与会话关闭发中性帧，避免远端按键卡住 |
+| 手柄输入 | 桌面主控端 `gilrs` 16ms 轮询，前四只按枚举顺序对应 0–3 号虚拟手柄；网页端用 Gamepad API（rAF），标准布局映射到 XInput（Y 轴取反、0.08 死区），按 `Gamepad.index` 对应槽位，拔掉补零帧。能力由 `welcome` 交集门控，双方有一端不支持就不发 |
+| 电量显示 | 桌面控制页顶栏显示「手柄 78%」：`gilrs::PowerInfo`（WGI `BatteryReport`）30 秒读一次，插拔/换会话立即重读；≤15% 提示一次。网页 Gamepad API 不提供电量，不显示 |
+| 震动回传 | 被控端启用 `vigem-client` 的 `unstable_xtarget_notification`，X360 通知回调记录左右马达，会话循环 30Hz 取变化发 `pad.rumble`（能力 `input.rumble`）；桌面用 `gilrs::ff` 回放，网页用 `vibrationActuator.playEffect("dual-rumble")`，不支持时静默忽略 |
+| 网页虚拟手柄 | `web/src/components/VirtualPad.tsx`：触屏左右摇杆（62% 行程打满、0.08 死区）+ 十字键 + ABXY + LB/RB/LT/RT + Back/Start，pointer capture 支持多指同时按；覆盖层 `pointer-events: none`，空白处仍操作远端鼠标；展开时暂停实体手柄轮询，收起后重发实体状态并补零帧 |
+| 手柄诊断与映射 | 桌面端「管理 → 手柄」页：`get_pad_diagnostics` 每 100ms 返回设备名、SDL 映射名与来源、UUID、VID/PID、电量、震动支持，以及原始与映射后的按键/摇杆/扳机；`set_pad_mapping(slot, mapping)` 按手柄保存 `swapAb` / `swapXy` 与四轴反转到 `client.json` 的 `padMapping[slot]`，下一次采样立即生效 |
+| 悬浮工具条 | 网页控制页底部工具条改为紧凑胶囊：可拖动、可收起，位置与状态存 `localStorage["screenwall.web.dock"]`，不再遮挡被控端右下角 |
+| 网页剪贴板修复 | 1.2s 自动轮询（`streaming && visible && hasFocus`）、`Ctrl+V` 改为「先同步再发粘贴」、非 HTTPS / 未授权时回退粘贴面板；桌面端剪贴板循环改为所有模式无条件启动，并先 abort 旧任务避免重复轮询 |
+| 网页剪贴板图片 | 复用 `ClipboardSync { text, image }` 与能力 `clipboard.image`（不在基线）。`web/src/clipboard.ts` 用 `clipboard.read()` 一次取回，有文本优先文本（Excel/Word 复制不会把表格变成图片），纯图片才取 `image/*` 转 PNG（≤8 MB）；收到图片先写本机剪贴板，失败时弹预览面板（复制 / 下载）；粘贴或拖入的文件走文件上传，落到被控端下载目录 |
+| 网页修饰键 | 软键盘面板新增 Ctrl / Alt / Shift / Win 锁存：点亮后发下一个键时按顺序按下修饰键、反序松开并自动取消；补 Tab / Del / 方向键与复制、粘贴、全选、撤销、Alt+Tab、Win+D；锁存时软键盘输入的单个字母/数字改为按物理扫描码发送 |
+| 会话录制 | 桌面控制页工具条录制按钮：`canvas.captureStream(30)` + `MediaRecorder` 编 WebM（VP9 → VP8），每 2 秒一块 base64 经 `recording_append` 追加到 `%USERPROFILE%\Videos\ScreenWall\Session-*.webm`（单块 ≤16 MiB，停止时 `sync_all`）；`send_control_input_impl` 同时把键鼠事件写进同名 `.inputs.jsonl`；录制中按钮红色闪烁 + `mm:ss` 计时，离开控制页/断开自动收尾 |
+| 移植说明 | 以上功能基于 v0.2.22 主线重新合入（`port/0.2.22`），与上游的 H.264 能力协商、WebRTC P2P、自动画质调节、可拖拽工具条、网页声音/文件/多显示器并存；上游已有的网页声音、文件传输与多显示器不再重复实现 |
