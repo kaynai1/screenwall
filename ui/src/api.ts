@@ -581,6 +581,45 @@ export async function saveScreenshot(dataUrl: string): Promise<string> {
   return invoke<string>("save_screenshot", { dataUrl });
 }
 
+export type RecordingInfo = {
+  id: number;
+  /** WebM 视频路径。 */
+  path: string;
+  /** 键鼠输入日志（JSON Lines）路径。 */
+  inputsPath: string;
+};
+
+/** 开始会话录制；画面由 WebView 的 MediaRecorder 编码后分块追加。 */
+export async function startRecording(
+  deviceId: string,
+  deviceName: string,
+): Promise<RecordingInfo> {
+  if (!isTauri) {
+    return {
+      id: 1,
+      path: "Videos\\ScreenWall\\Session-demo.webm",
+      inputsPath: "Videos\\ScreenWall\\Session-demo.inputs.jsonl",
+    };
+  }
+  return invoke<RecordingInfo>("recording_start", { deviceId, deviceName });
+}
+
+export async function appendRecording(id: number, data: string): Promise<void> {
+  if (!isTauri) return;
+  await invoke<void>("recording_append", { id, data });
+}
+
+export async function stopRecording(id: number): Promise<RecordingInfo> {
+  if (!isTauri) {
+    return {
+      id,
+      path: "Videos\\ScreenWall\\Session-demo.webm",
+      inputsPath: "Videos\\ScreenWall\\Session-demo.inputs.jsonl",
+    };
+  }
+  return invoke<RecordingInfo>("recording_stop", { id });
+}
+
 /** 修改设备名（服务器持久化，所有端同步）。 */
 export function renameDevice(deviceId: string, name: string): Promise<void> {
   if (!isTauri) return delay(200);

@@ -9,6 +9,7 @@ mod logging;
 mod p2p;
 mod panels;
 mod quality;
+mod record;
 mod tray;
 mod update;
 mod wall;
@@ -780,6 +781,8 @@ struct Shared {
     remember_authorized: AtomicBool,
     /// 文件上传/下载状态。
     files: StdMutex<files::Hub>,
+    /// 会话录制：前端 MediaRecorder 的 WebM 分块与键鼠输入日志。
+    recording: StdMutex<record::Hub>,
     /// 剪贴板同步开关（运行中立即生效）。
     clipboard_on: AtomicBool,
     /// 主控端物理手柄的电量（本地读取，不经过协议）；没有手柄或没开会话时为 `None`。
@@ -2085,6 +2088,37 @@ async fn save_screenshot(data_url: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn recording_start(
+    shared: State<'_, Arc<Shared>>,
+    device_id: String,
+    device_name: String,
+) -> Result<record::RecordingInfo, String> {
+    shared
+        .recording
+        .lock()
+        .unwrap()
+        .start(&device_id, &device_name)
+}
+
+/// 追加一块前端 MediaRecorder 产出的 WebM（base64）。
+#[tauri::command]
+async fn recording_append(
+    shared: State<'_, Arc<Shared>>,
+    id: u64,
+    data: String,
+) -> Result<(), String> {
+    shared.recording.lock().unwrap().append(id, &data)
+}
+
+#[tauri::command]
+async fn recording_stop(
+    shared: State<'_, Arc<Shared>>,
+    id: u64,
+) -> Result<record::RecordingInfo, String> {
+    shared.recording.lock().unwrap().stop(id)
+}
+
+#[tauri::command]
 async fn rename_device(
     shared: State<'_, Arc<Shared>>,
     device_id: String,
@@ -2844,6 +2878,8 @@ async fn close_control_session(app: &AppHandle, shared: &Arc<Shared>, only_token
     let Some(control) = control else { return };
     // 会话结束，文件传输一并作废（未下完的临时文件会被删掉）。
     shared.files.lock().unwrap().reset();
+    // 录制跟着会话走：前端来不及停时由这里刷盘收尾。
+    shared.recording.lock().unwrap().reset();
     if let Some(out) = route_control_out(
         shared,
         control.session,
@@ -3498,6 +3534,8 @@ async fn send_control_input_impl(
     let out = control_out(shared, control.session)
         .await
         .ok_or_else(|| "主控连接尚未就绪".to_string())?;
+    // 录制中的输入日志与视频共用同一条会话时间轴。
+    shared.recording.lock().unwrap().log_input(&events);
     let message = Message::Input(InputBatch { events });
     if !send_tunnel_json(&out, control.session, &message) {
         return Err("主控连接已断开".into());
@@ -6886,6 +6924,7 @@ fn main() {
         allow_control: AtomicBool::new(allow_control),
         remember_authorized: AtomicBool::new(remember_authorized),
         files: StdMutex::new(files::Hub::default()),
+        recording: StdMutex::new(record::Hub::default()),
         clipboard_on: AtomicBool::new(clipboard_on),
         pad_battery: StdMutex::new(None),
         pad_rumble: StdMutex::new([[0, 0]; MAX_PADS]),
@@ -7012,6 +7051,9 @@ fn main() {
             send_power,
             send_secure_attention,
             save_screenshot,
+            recording_start,
+            recording_append,
+            recording_stop,
             rename_device,
             refresh_devices,
             submit_feedback,

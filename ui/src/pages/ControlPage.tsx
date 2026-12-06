@@ -37,6 +37,8 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldCheck,
+  Square,
+  Video,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -53,8 +55,11 @@ import {
   isTauri,
   reconnectDirect,
   reportAudioStats,
+  appendRecording,
   requestVideoKeyframe,
   saveScreenshot,
+  startRecording,
+  stopRecording,
   sendControlInput,
   sendPower,
   sendSecureAttention,
@@ -94,6 +99,7 @@ import {
   type PadBattery,
   type PowerAction,
   type ReconnectProgress,
+  type RecordingInfo,
   type RemoteDisplay,
   type StreamQuality,
 } from "../api";
@@ -234,6 +240,50 @@ function syntheticDeviceView(deviceId: string): DeviceView {
     controllable: true,
     ip,
   };
+}
+
+/** 一次录制的前端状态：MediaRecorder 每 2 秒产出一块 WebM。 */
+type RecorderSession = {
+  id: number;
+  recorder: MediaRecorder;
+  canvas: HTMLCanvasElement;
+  context: CanvasRenderingContext2D;
+  raf: number;
+  /** 按顺序把分块写到后端，避免 IPC 乱序。 */
+  chain: Promise<void>;
+  startedAt: number;
+  /** 写入失败只提示一次。 */
+  failed: string | null;
+};
+
+function recordingMime(): string | null {
+  if (typeof MediaRecorder === "undefined") return null;
+  for (const type of ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"]) {
+    if (MediaRecorder.isTypeSupported(type)) return type;
+  }
+  return null;
+}
+
+function recordingBitrate(width: number, height: number): number {
+  // 屏幕内容压缩率高，按 0.1 bit/像素/帧给码率，夹在 2.5–12 Mbps。
+  return Math.round(
+    Math.min(12_000_000, Math.max(2_500_000, width * height * 30 * 0.1)),
+  );
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const step = 0x8000;
+  for (let index = 0; index < bytes.length; index += step) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + step));
+  }
+  return btoa(binary);
+}
+
+function clockText(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
 const QUALITY_OPTIONS = [
@@ -481,6 +531,11 @@ export default function ControlPage({
   // 主控端物理手柄电量：本地读取，只在桌面客户端有值。
   const [padBattery, setPadBattery] = useState<PadBattery | null>(null);
   const padLowNotifiedRef = useRef(false);
+  // 会话录制：画面由 MediaRecorder 编成 WebM，键鼠日志由后端按同一时间轴写。
+  const [recording, setRecording] = useState(false);
+  const [recordingBusy, setRecordingBusy] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const recorderRef = useRef<RecorderSession | null>(null);
   const [qualityOpen, setQualityOpen] = useState(false);
   const healthMenuRef = useRef<HTMLDivElement | null>(null);
   // 断线自动重连：`null` 表示没有在重连；`failed` 表示 5 次都失败，等用户点重试。
@@ -1644,6 +1699,8 @@ export default function ControlPage({
         volumeTimerRef.current = null;
       }
       if (guardTimer !== undefined) window.clearTimeout(guardTimer);
+      // 离开画面/重连时把录制收尾；写盘和 stop 命令在后台完成。
+      if (recorderRef.current) void endRecording();
       // 这里不断开会话：离开页面去「文件传输」时还要继续用这条会话。
       // 真正的断开由 App 的页面跳转（stopActiveSession）或后端换会话时完成。
     };
@@ -1701,6 +1758,18 @@ export default function ControlPage({
     }, 2000);
     return () => window.clearInterval(timer);
   }, [audioOn]);
+
+  // 录制时长：每秒从开始时间算一次，避免定时器漂移。
+  useEffect(() => {
+    if (!recording) return;
+    const timer = window.setInterval(() => {
+      const session = recorderRef.current;
+      if (session) {
+        setRecordingSeconds(Math.floor((performance.now() - session.startedAt) / 1000));
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [recording]);
 
   // 第一帧到达时组件才渲染 <img>，这里把缓存的首帧补上。
   useLayoutEffect(() => {
@@ -1941,6 +2010,143 @@ export default function ControlPage({
     releaseAllRemote();
     setCaptured(false);
     escStreakRef.current = 0;
+  }
+
+  // ---------------------------------------------------------------- 会话录制
+
+  async function beginRecording() {
+    if (recordingBusy || recorderRef.current) return;
+    if (phase !== "live" || !hasFrameRef.current) {
+      notify("画面连上后才能录制", "info");
+      return;
+    }
+    const mime = recordingMime();
+    const image = screenRef.current;
+    if (!mime || !image) {
+      notify("当前环境不支持录制（MediaRecorder 不可用）", "error");
+      return;
+    }
+    const width = image.naturalWidth || frameStatsRef.current.width || 1280;
+    const height = image.naturalHeight || frameStatsRef.current.height || 720;
+    if (!width || !height) {
+      notify("还没有可用画面，等画面出来再试", "error");
+      return;
+    }
+    setRecordingBusy(true);
+    let info: RecordingInfo;
+    try {
+      info = await startRecording(deviceId, deviceLabel);
+    } catch (error) {
+      setRecordingBusy(false);
+      notify(`开始录制失败：${errorLine(error)}`, "error");
+      return;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+    if (!context) {
+      setRecordingBusy(false);
+      void stopRecording(info.id).catch(() => {});
+      notify("当前环境不支持录制（Canvas 不可用）", "error");
+      return;
+    }
+    // 先画一帧，避免录像开头是一块空白。
+    try {
+      context.drawImage(image, 0, 0, width, height);
+    } catch {
+      // 图片还没解码完时下一帧会补上。
+    }
+    let recorder: MediaRecorder;
+    try {
+      const stream = canvas.captureStream(30);
+      recorder = new MediaRecorder(stream, {
+        mimeType: mime,
+        videoBitsPerSecond: recordingBitrate(width, height),
+      });
+    } catch (error) {
+      setRecordingBusy(false);
+      void stopRecording(info.id).catch(() => {});
+      notify(`初始化录制失败：${errorLine(error)}`, "error");
+      return;
+    }
+    const session: RecorderSession = {
+      id: info.id,
+      recorder,
+      canvas,
+      context,
+      raf: 0,
+      chain: Promise.resolve(),
+      startedAt: performance.now(),
+      failed: null,
+    };
+    recorder.ondataavailable = (event) => {
+      if (!event.data || event.data.size === 0) return;
+      const blob = event.data;
+      session.chain = session.chain
+        .then(async () => {
+          const buffer = await blob.arrayBuffer();
+          await appendRecording(session.id, bytesToBase64(new Uint8Array(buffer)));
+        })
+        .catch((error: unknown) => {
+          if (!session.failed) session.failed = errorLine(error);
+        });
+    };
+    recorder.start(2000);
+    const draw = () => {
+      session.raf = window.requestAnimationFrame(draw);
+      const frame = screenRef.current;
+      // 画面可能是 <img>（MJPEG）或 <canvas>（WebCodecs），后者没有 complete。
+      const ready = frame
+        ? frame instanceof HTMLImageElement
+          ? frame.complete && frame.naturalWidth > 0
+          : true
+        : false;
+      if (frame && ready) {
+        try {
+          session.context.drawImage(frame, 0, 0, session.canvas.width, session.canvas.height);
+        } catch {
+          // 换帧瞬间偶尔会抛，跳过这一帧即可。
+        }
+      }
+    };
+    draw();
+    recorderRef.current = session;
+    setRecording(true);
+    setRecordingSeconds(0);
+    setRecordingBusy(false);
+    notify(`开始录制，视频保存到 ${info.path}`, "info");
+  }
+
+  async function endRecording() {
+    const session = recorderRef.current;
+    if (!session) return;
+    recorderRef.current = null;
+    setRecording(false);
+    window.cancelAnimationFrame(session.raf);
+    try {
+      await new Promise<void>((resolve) => {
+        if (session.recorder.state === "inactive") {
+          resolve();
+          return;
+        }
+        session.recorder.addEventListener("stop", () => resolve(), { once: true });
+        session.recorder.stop();
+      });
+      // 最后一块 WebM 在 stop 前排队，等它写完再结束录制。
+      await session.chain;
+      const info = await stopRecording(session.id);
+      if (session.failed) {
+        notify(`录制已保存，但有分块写入失败：${session.failed}`, "error");
+      } else {
+        notify(`录制已保存到 ${info.path}（输入日志 ${info.inputsPath}）`, "success");
+      }
+    } catch (error) {
+      notify(`保存录制失败：${errorLine(error)}`, "error");
+    } finally {
+      for (const track of session.recorder.stream.getTracks()) track.stop();
+      setRecordingSeconds(0);
+    }
   }
 
   async function requestScreenshot() {
@@ -3038,6 +3244,28 @@ export default function ControlPage({
             >
               <Camera size={16} strokeWidth={1.75} />
               <span className="ctrl-dock-label">截图</span>
+            </button>
+            <button
+              type="button"
+              className={`ctrl-dock-btn ${recording ? "is-recording" : ""}`}
+              disabled={offline || recordingBusy || (!recording && !live)}
+              onClick={() => void (recording ? endRecording() : beginRecording())}
+              title={
+                recording
+                  ? `停止录制（已录 ${clockText(recordingSeconds)}）`
+                  : "录制本次远程会话（画面 + 键鼠）"
+              }
+              aria-label={recording ? "停止录制" : "开始录制"}
+              aria-pressed={recording}
+            >
+              {recording ? (
+                <Square size={16} strokeWidth={1.75} />
+              ) : (
+                <Video size={16} strokeWidth={1.75} />
+              )}
+              <span className="ctrl-dock-label">
+                {recording ? `停止 ${clockText(recordingSeconds)}` : "录制"}
+              </span>
             </button>
             <button
               type="button"

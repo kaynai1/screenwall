@@ -748,6 +748,41 @@
   opacity: 0.45;
 }
 
+.ctrl-dock-btn.is-recording {
+  border-color: var(--red-line);
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.ctrl-dock-btn.is-recording svg {
+  color: var(--red);
+}
+
+.ctrl-dock-btn.is-recording .ctrl-dock-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ctrl-dock-btn.is-recording .ctrl-dock-label::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--red);
+  animation: ctrl-record-pulse 1.2s var(--ease) infinite;
+}
+
+@keyframes ctrl-record-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+
 .ctrl-dock-sep {
   width: 1px;
   height: 18px;

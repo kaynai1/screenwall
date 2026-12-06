@@ -136,3 +136,21 @@ Rust 侧 `crates/client/src/errors.rs::user_message` 负责把 `anyhow` 的上�
 - 图标按钮补齐 `aria-label`；列表行仍用 `role="button"` + `tabIndex={0}` + 回车/空格。
 - 控制页：点画面进入键鼠捕获，捕获期间 `Tab` 与方向键都发给远端；连按两次 `Esc` 或点「释放键盘」退出捕获，焦点交还给「释放键盘」按钮。
   未捕获时 `Tab` 走本地焦点（键盘用户不会被困在画面区），方向键仍转发；焦点在 `input`/`textarea`/`select`/`contenteditable` 里时永不捕获。
+
+### 会话录制
+
+控制页工具条「截图」右侧新增录制按钮，录制**画面 + 键鼠输入**：
+
+- 画面：前端把远端画面逐帧画进离屏 `canvas`，`canvas.captureStream(30)` + `MediaRecorder`
+  编成 WebM（优先 VP9，退回 VP8），码率约 0.1 bit/像素/帧、限制在 2.5–12 Mbps。
+- 落盘：每 2 秒一块 `Blob` 转 base64，经 `recording_append(id, data)` 顺序写入
+  `%USERPROFILE%\Videos\ScreenWall\Session-YYYYMMDD-HHMMSS.webm`；Rust 侧只做追加，
+  不在内存里攒整个录像（`crates/client/src/record.rs`，单块上限 16 MiB）。
+- 输入：`send_control_input_impl` 在发送键鼠事件时附带给录制 Hub 记一行
+  `{"t": 毫秒, "events": [...]}`，写入同名 `.inputs.jsonl`，首行是设备 id/名称/版本。
+- 按钮：录制中变红并显示闪烁圆点与 `mm:ss` 计时，再点一次停止；会话结束、退出控制页或
+  断开连接时自动收尾并刷盘。停止后提示视频与输入日志的完整路径。
+- 仅桌面主控端提供（网页端没有本地文件系统）。
+
+验证：`record.rs` 三个单测覆盖分块落盘、输入日志、重复开始/错误 id 拒绝与空块拒绝；
+`cargo test -p screenwall-client record`、`cargo check -p screenwall-client` 通过。
