@@ -30,16 +30,39 @@ export type UpdateProgress = {
 };
 
 /** 浏览器预览用的假版本号，与 Cargo / tauri 配置一致。 */
-const PREVIEW_VERSION = "0.2.24";
+const PREVIEW_VERSION = "0.2.25";
 
-/** 当前运行版本；浏览器预览返回固定值。 */
-export async function currentVersion(): Promise<string> {
-  if (!isTauri) return PREVIEW_VERSION;
-  try {
-    return await getVersion();
-  } catch {
-    return PREVIEW_VERSION;
+/** 已经拿到的版本号；还没读过时为 null。 */
+let cachedVersionValue: string | null = null;
+let versionPromise: Promise<string> | null = null;
+
+/**
+ * 当前运行版本；浏览器预览返回固定值。
+ *
+ * 结果会被缓存：App 启动时就取一次，设置页「关于」直接复用，
+ * 不用等一次额外的 IPC 才能把版本号画出来。失败不缓存，下次重试。
+ */
+export function currentVersion(): Promise<string> {
+  if (!isTauri) return Promise.resolve(PREVIEW_VERSION);
+  if (cachedVersionValue !== null) return Promise.resolve(cachedVersionValue);
+  if (!versionPromise) {
+    versionPromise = getVersion().then(
+      (value) => {
+        cachedVersionValue = value;
+        return value;
+      },
+      () => {
+        versionPromise = null;
+        return PREVIEW_VERSION;
+      },
+    );
   }
+  return versionPromise;
+}
+
+/** 同步读已缓存的版本号；设置页首帧用它避免先闪一下占位值。 */
+export function cachedVersion(): string | null {
+  return isTauri ? cachedVersionValue : PREVIEW_VERSION;
 }
 
 /**

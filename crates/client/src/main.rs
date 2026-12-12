@@ -4885,8 +4885,10 @@ async fn test_server(shared: State<'_, Arc<Shared>>, url: String) -> Result<u64,
 }
 
 /// 是否已写入当前用户的启动项（HKCU\...\Run）。
-#[tauri::command]
-fn get_autostart() -> bool {
+///
+/// 走 `reg.exe` 子进程，放在阻塞线程池里调用：Tauri 的同步命令在 IPC
+/// 主线程上执行，启动一个子进程若被安全软件扫描，会把整个窗口卡住几秒。
+fn autostart_enabled() -> bool {
     let output = std::process::Command::new("reg")
         .args([
             "query",
@@ -4899,7 +4901,20 @@ fn get_autostart() -> bool {
 }
 
 #[tauri::command]
-fn set_autostart(enabled: bool) -> Result<bool, String> {
+async fn get_autostart() -> bool {
+    tauri::async_runtime::spawn_blocking(autostart_enabled)
+        .await
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+async fn set_autostart(enabled: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || set_autostart_blocking(enabled))
+        .await
+        .map_err(|error| format!("写入启动项失败: {error}"))?
+}
+
+fn set_autostart_blocking(enabled: bool) -> Result<bool, String> {
     if enabled {
         let exe = std::env::current_exe().map_err(|error| format!("定位程序失败: {error}"))?;
         let value = format!("\"{}\"", exe.display());
@@ -4921,7 +4936,7 @@ fn set_autostart(enabled: bool) -> Result<bool, String> {
             return Err("写入启动项失败（reg add 返回错误）".into());
         }
     } else {
-        if !get_autostart() {
+        if !autostart_enabled() {
             return Ok(false);
         }
         let status = std::process::Command::new("reg")
@@ -6691,8 +6706,15 @@ fn init_tracing() {
 /// 用系统默认浏览器打开项目链接（只允许官网与 GitHub 仓库）。
 ///
 /// 设置 → 关于里用；白名单写在 Rust 侧，前端传任意 URL 也打不开别的地址。
+/// ShellExecute 会拉起浏览器进程，放到阻塞线程池里执行，避免冻结窗口。
 #[tauri::command]
-fn open_external(url: String) -> Result<(), String> {
+async fn open_external(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_external_blocking(url))
+        .await
+        .map_err(|error| format!("打开浏览器失败: {error}"))?
+}
+
+fn open_external_blocking(url: String) -> Result<(), String> {
     const ALLOWED: [&str; 2] = [
         "https://kaynai1.github.io/screenwall/",
         "https://github.com/kaynai1/screenwall",
@@ -6727,22 +6749,31 @@ fn open_external(url: String) -> Result<(), String> {
 
 /// 打开日志目录（资源管理器）。
 #[tauri::command]
-fn open_log_dir() -> Result<String, String> {
-    let dir = logging::log_dir(&base_dir());
-    std::fs::create_dir_all(&dir).map_err(|error| format!("创建日志目录失败: {error}"))?;
-    std::process::Command::new("explorer")
-        .arg(&dir)
-        .spawn()
-        .map_err(|error| format!("打开目录失败: {error}"))?;
-    Ok(dir.display().to_string())
+async fn open_log_dir() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| -> Result<String, String> {
+        let dir = logging::log_dir(&base_dir());
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("创建日志目录失败: {error}"))?;
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|error| format!("打开目录失败: {error}"))?;
+        Ok(dir.display().to_string())
+    })
+    .await
+    .map_err(|error| format!("打开目录失败: {error}"))?
 }
 
 /// 导出诊断包（日志 + 脱敏配置），返回目录路径。
 #[tauri::command]
-fn export_diagnostics() -> Result<String, String> {
-    let path = logging::export(&base_dir())?;
-    tracing::info!(path = %path.display(), "已导出诊断包");
-    Ok(path.display().to_string())
+async fn export_diagnostics() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| -> Result<String, String> {
+        let path = logging::export(&base_dir())?;
+        tracing::info!(path = %path.display(), "已导出诊断包");
+        Ok(path.display().to_string())
+    })
+    .await
+    .map_err(|error| format!("导出诊断包失败: {error}"))?
 }
 
 /// 检查是否有新版本：同时问自建服务器和 GitHub Releases，取较新的那个。
@@ -6859,9 +6890,13 @@ async fn download_update(
 }
 
 /// 启动安装包并退出本程序；NSIS 静默安装，装完由用户从开始菜单打开。
+/// ShellExecute(runas) 会弹 UAC，放到阻塞线程池里等，别卡住窗口。
 #[tauri::command]
-fn install_update(app: AppHandle, path: String) -> Result<(), String> {
-    update::install_update(&path)?;
+async fn install_update(app: AppHandle, path: String) -> Result<(), String> {
+    let install_path = path.clone();
+    tauri::async_runtime::spawn_blocking(move || update::install_update(&install_path))
+        .await
+        .map_err(|error| format!("启动安装程序失败: {error}"))??;
     tracing::info!(%path, "已启动新版本安装包，准备退出");
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -6873,18 +6908,22 @@ fn install_update(app: AppHandle, path: String) -> Result<(), String> {
 
 /// 当前日志占用空间与文件数，设置页用来提示。
 #[tauri::command]
-fn get_log_info() -> Value {
-    let files = logging::log_files(&base_dir());
-    let bytes: u64 = files
-        .iter()
-        .filter_map(|path| std::fs::metadata(path).ok())
-        .map(|meta| meta.len())
-        .sum();
-    json!({
-        "dir": logging::log_dir(&base_dir()).display().to_string(),
-        "files": files.len(),
-        "bytes": bytes,
+async fn get_log_info() -> Value {
+    tauri::async_runtime::spawn_blocking(|| {
+        let files = logging::log_files(&base_dir());
+        let bytes: u64 = files
+            .iter()
+            .filter_map(|path| std::fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .sum();
+        json!({
+            "dir": logging::log_dir(&base_dir()).display().to_string(),
+            "files": files.len(),
+            "bytes": bytes,
+        })
     })
+    .await
+    .unwrap_or_else(|_| json!({ "dir": "", "files": 0, "bytes": 0 }))
 }
 
 fn main() {

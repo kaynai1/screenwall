@@ -483,7 +483,7 @@
 | 全屏工具条遮挡 | 桌面控制页 `body.is-immersive` 状态下工具条默认收成「工具」小胶囊（单击展开、⌄ 收起）；长按 320ms 或拖左侧把手可移动，`clampDock` 限制在窗口内，位置与收起状态存 `localStorage["screenwall.client.dock"]`；窗口模式保持原样 |
 | 诊断页说明 | 「管理 → 手柄」页顶部注明是只读页面：需要按实体手柄观察灯和数值，点页面图标不会发送输入 |
 
-## 未发布（2026-12-13）：屏幕墙管理与文件剪贴板
+## v0.2.25（2026-12-13）：屏幕墙管理与文件剪贴板
 
 | 项目 | 内容 |
 | --- | --- |
@@ -495,3 +495,4 @@
 | 文件剪贴板 | 协议新增 `ClipboardSync.files` 与能力 `clipboard.files`（只进 `CURRENT`）。Windows 端读 `CF_HDROP`（`DragQueryFileW`），只接受普通文件、最多 8 个、合计 ≤8 MB；接收端把 base64 解码到 `%TEMP%\ScreenWall-Clipboard\<pid>-<seq>\` 后写 `DROPFILES` + `CF_HDROP`，在资源管理器里可直接粘贴；文件名做非法字符过滤与长度截断。旧版本对端不协商该能力即不发送 |
 | P2P 失败原因 | 打洞失败仍静默回退中转，但 `ControlInfo` 新增 `p2pNote`：超时、被拒绝、缺少打洞地址或凭据、套接字错误等具体原因显示在控制页连接信息下方，便于判断是网络还是对端问题 |
 | 移除服务器管理 | 删除「管理 → 服务器管理」入口、`ServerPage`、`panels.rs` sidecar 生命周期、`kaypanel.exe` 打包资源与 `third_party/kaypanel/` vendor、Go 构建脚本及 CI 中的 Go 步骤；客户端不再带 KayPanel，安装包不再需要 Go 工具链 |
+| 设置页卡顿 | Tauri 的同步命令在 IPC 主线程上执行。`get_autostart` / `set_autostart`（拉起 `reg.exe`）、`open_external`（ShellExecute 浏览器）、`open_log_dir` / `export_diagnostics` / `get_log_info` / `install_update`（ShellExecute + UAC）改为 `async` + `spawn_blocking`，子进程/磁盘操作不再顶住窗口；`update.ts` 缓存 `getVersion` 结果，设置页首帧直接显示版本号 |

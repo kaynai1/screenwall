@@ -12,7 +12,7 @@ android {
         minSdk 24
         targetSdk 34
         versionCode 224
-        versionName "0.2.24"
+        versionName "0.2.25"
     }
 
     // 发到 Release 的安装包必须带签名，否则手机装不上、更装不上更新。

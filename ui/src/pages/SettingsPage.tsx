@@ -41,6 +41,7 @@ import {
 } from "../api";
 import { Modal, Progress, Segmented, Switch } from "../components/ui";
 import {
+  cachedVersion,
   checkUpdate,
   currentVersion,
   downloadUpdate,
@@ -174,7 +175,8 @@ export default function SettingsPage({
   });
 
   // 软件更新：检查结果与下载/安装状态分开维护。
-  const [version, setVersion] = useState("0.1.0");
+  // 版本号在 App 启动时已经取过一次，这里先用缓存，避免「关于」首帧闪占位值。
+  const [version, setVersion] = useState(() => cachedVersion() ?? "0.1.0");
   const [update, setUpdate] = useState<UpdatePhase>({ kind: "idle" });
   const [download, setDownload] = useState<DownloadPhase>({ kind: "idle" });
   /** 打开官网 / GitHub 失败时的提示（正常情况下不会出现）。 */
