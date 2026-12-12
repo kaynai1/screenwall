@@ -15,7 +15,7 @@ use crate::auth::{
     bearer_token, hash_password, hash_token, new_device_id, new_token, now_ms, valid_device_id,
     valid_password, valid_username, verify_password,
 };
-use crate::state::{AppState, WsOut};
+use crate::state::{try_send_out, AppState, WsOut};
 use crate::tls::PeerAddr;
 
 pub struct ApiError {
@@ -536,7 +536,7 @@ pub async fn delete_device(
 
     let key = AppState::device_key(auth.user_id, &device_id);
     if let Some(conn) = state.devices.write().await.remove(&key) {
-        let _ = conn.tx.send(WsOut::Close);
+        try_send_out(&conn.tx, WsOut::Close);
     }
     state
         .close_sessions_for_device(&key, 4201, "device removed")
@@ -574,7 +574,7 @@ pub async fn revoke_device(
     // 断开该设备作为被控端的长连接，并结束它参与的会话（同时写入审计）。
     let key = AppState::device_key(auth.user_id, &device_id);
     if let Some(conn) = state.devices.write().await.remove(&key) {
-        let _ = conn.tx.send(WsOut::Close);
+        try_send_out(&conn.tx, WsOut::Close);
     }
     state
         .close_sessions_for_device(&key, 4201, "token revoked")
@@ -784,8 +784,10 @@ pub async fn resolve_local_id(
     let Some(id) = normalize_local_id(&req.id) else {
         return Err(bad_request("识别码是 9 位数字"));
     };
-    let rows = state.db.list_devices(auth.user_id).map_err(internal)?;
-    let matches: Vec<_> = rows.into_iter().filter(|row| row.local_id == id).collect();
+    let matches = state
+        .db
+        .devices_by_local_id(auth.user_id, &id)
+        .map_err(internal)?;
     if matches.is_empty() {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,

@@ -44,6 +44,7 @@ use webrtc::rtp_transceiver::RtpSender;
 use webrtc::runtime::default_runtime;
 
 use crate::cloud;
+use crate::outbox::VideoOutbox;
 use crate::server::AgentState;
 
 /// 同时协商 / 保持的 WebRTC 连接上限。正常只有一条，留点余量给刚失败的重试。
@@ -529,10 +530,21 @@ async fn run_channel(
     signal: mpsc::UnboundedSender<Signal>,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel::<WsMessage>();
+    // 和数据通道共用同一条写任务；视频帧只留最新一帧，拥塞不排队。
+    let video_out = VideoOutbox::new();
+    let writer_video = video_out.clone();
     let dc_writer = dc.clone();
     let sink_writer = sink.clone();
     tokio::spawn(async move {
-        while let Some(message) = rx.recv().await {
+        loop {
+            let message = tokio::select! {
+                biased;
+                message = rx.recv() => match message {
+                    Some(message) => message,
+                    None => break,
+                },
+                frame = writer_video.take() => frame,
+            };
             match message {
                 WsMessage::Text(text) => {
                     if dc_writer.send_text(&text).await.is_err() {
@@ -631,6 +643,7 @@ async fn run_channel(
                             pending.lock().unwrap().entry(session).or_default();
                             let task_state = state.clone();
                             let task_out = tx.clone();
+                            let task_video = video_out.clone();
                             let task_sessions = sessions.clone();
                             tokio::spawn(async move {
                                 // WebRTC 只走账号信令，能进来的都是同账号主控端，
@@ -642,6 +655,7 @@ async fn run_channel(
                                     false,
                                     true,
                                     true,
+                                    &task_video,
                                     &task_out,
                                     &task_sessions,
                                 )

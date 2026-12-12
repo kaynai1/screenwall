@@ -9,8 +9,27 @@
 //! 都是进程内状态，重启后计数丢失，这是有意为之的取舍。
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// 清理间隔：不再每次调用都全表 retain（撞库/刷接口时会把接口本身拖慢）。
+const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
+
+static START: OnceLock<Instant> = OnceLock::new();
+
+fn elapsed_millis() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn due_for_prune(last: &AtomicU64, now_millis: u64) -> bool {
+    let previous = last.load(Ordering::Relaxed);
+    if now_millis.saturating_sub(previous) < PRUNE_INTERVAL.as_millis() as u64 {
+        return false;
+    }
+    last.store(now_millis, Ordering::Relaxed);
+    true
+}
 
 /// 生产默认值：5 次失败锁定 60 秒。
 pub const MAX_FAILURES: u32 = 5;
@@ -26,6 +45,7 @@ struct Entry {
 /// 登录失败限流器，可安全地被多个请求共享。
 pub struct LoginLimiter {
     entries: Mutex<HashMap<(String, String), Entry>>,
+    last_prune: AtomicU64,
     max_failures: u32,
     lockout: Duration,
 }
@@ -34,6 +54,7 @@ impl LoginLimiter {
     pub fn new(max_failures: u32, lockout: Duration) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            last_prune: AtomicU64::new(0),
             max_failures: max_failures.max(1),
             lockout,
         }
@@ -46,7 +67,9 @@ impl LoginLimiter {
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        prune(&mut entries, now, self.lockout);
+        if due_for_prune(&self.last_prune, elapsed_millis()) {
+            prune(&mut entries, now, self.lockout);
+        }
         let entry = entries.get(&key(username, ip))?;
         remaining(entry.locked_until?, now)
     }
@@ -58,12 +81,20 @@ impl LoginLimiter {
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        prune(&mut entries, now, self.lockout);
+        if due_for_prune(&self.last_prune, elapsed_millis()) {
+            prune(&mut entries, now, self.lockout);
+        }
         let entry = entries.entry(key(username, ip)).or_insert(Entry {
             failures: 0,
             last_failure: now,
             locked_until: None,
         });
+        // 锁定期已过但条目还没被定期清理：从零开始计数，否则下一次失败
+        // 会因为旧的失败次数立刻再次锁定。
+        if entry.locked_until.is_some_and(|until| until <= now) {
+            entry.failures = 0;
+            entry.locked_until = None;
+        }
         entry.failures = entry.failures.saturating_add(1);
         entry.last_failure = now;
         if entry.failures >= self.max_failures {
@@ -111,6 +142,7 @@ fn prune(entries: &mut HashMap<(String, String), Entry>, now: Instant, lockout: 
 /// 速率写 0 时该限流器不生效（永远放行），用于在配置里关闭某条限制。
 pub struct RateLimiter {
     entries: Mutex<HashMap<String, Bucket>>,
+    last_prune: AtomicU64,
     rate: u32,
     per: Duration,
     burst: u32,
@@ -127,6 +159,7 @@ impl RateLimiter {
     pub fn new(rate: u32, per: Duration, burst: u32) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            last_prune: AtomicU64::new(0),
             rate,
             per,
             burst: burst.max(1),
@@ -150,8 +183,9 @@ impl RateLimiter {
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        // 定期清理长时间未访问的 key，避免内存无限增长。
-        if entries.len() > 4096 {
+        // 定期清理长时间未访问的 key，避免内存无限增长；按时间间隔而不是
+        // 每次调用都全表 retain（后者在大规模撞库时会退化成 O(n) 每请求）。
+        if entries.len() > 4096 && due_for_prune(&self.last_prune, elapsed_millis()) {
             prune_buckets(&mut entries, now, self.per);
         }
         let refill_per_sec = self.rate as f64 / self.per.as_secs_f64();

@@ -349,7 +349,7 @@ struct ControlFrameEvent {
     fps: u16,
     bytes: usize,
     /// `"jpeg"` 或 `"h264"`。
-    codec: String,
+    codec: &'static str,
     /// H.264 关键帧（含 SPS/PPS）；界面在解出关键帧前丢弃后续帧。
     keyframe: bool,
     /// JPEG 帧的 data URL（`data:image/jpeg;base64,…`），H.264 时为空串。
@@ -487,7 +487,10 @@ struct ControlSession {
     /// 当前订阅的显示器；`DISPLAY_ALL` 表示整块虚拟桌面。
     display: u32,
     /// 被控端在会话开始时上报的显示器列表。
-    displays: Vec<DisplayInfo>,
+    ///
+    /// 用 `Arc` 包一层：视频帧处理每帧都会 `clone` 整份会话，
+    /// 不能让显示器列表跟着每帧复制一次。
+    displays: Arc<Vec<DisplayInfo>>,
     /// 主控端是否想要系统声音（面板开关状态，不是实际订阅状态）。
     audio_enabled: bool,
     /// 实际生效的声音订阅 id；`None` 表示还没收到 `audio.sub.ok`。
@@ -2086,7 +2089,10 @@ async fn close_relay_session(shared: &Arc<Shared>, session: u32) {
 /// 把当前画面存成 JPEG；返回落盘路径。
 #[tauri::command]
 async fn save_screenshot(data_url: String) -> Result<String, String> {
-    save_screenshot_impl(&data_url)
+    // 最大 8MB 的 base64 解码 + 落盘，不能放在异步运行时线程上。
+    tauri::async_runtime::spawn_blocking(move || save_screenshot_impl(&data_url))
+        .await
+        .map_err(|error| format!("保存截图任务失败: {error}"))?
 }
 
 #[tauri::command]
@@ -2655,7 +2661,7 @@ async fn start_control_impl(
         quality: 65,
         codec: VideoCodec::Mjpeg,
         display: 0,
-        displays: Vec::new(),
+        displays: Arc::new(Vec::new()),
         audio_enabled: false,
         audio_id: None,
         audio_rate: 0,
@@ -3544,15 +3550,17 @@ async fn send_control_input_impl(
     events: Vec<InputEvent>,
 ) -> Result<(), String> {
     require_session(shared).await?;
-    let control = shared
-        .control
-        .read()
-        .await
-        .clone()
-        .ok_or_else(|| "控制会话尚未建立".to_string())?;
-    if control.client_token != client_token {
-        return Err("控制会话已切换，请重新连接".into());
-    }
+    // 输入批次每秒几十次，只取需要的两个标量，别整份克隆控制会话。
+    let session = {
+        let control = shared.control.read().await;
+        let control = control
+            .as_ref()
+            .ok_or_else(|| "控制会话尚未建立".to_string())?;
+        if control.client_token != client_token {
+            return Err("控制会话已切换，请重新连接".into());
+        }
+        control.session
+    };
     if events.is_empty() {
         return Ok(());
     }
@@ -3562,13 +3570,13 @@ async fn send_control_input_impl(
             events.len()
         ));
     }
-    let out = control_out(shared, control.session)
+    let out = control_out(shared, session)
         .await
         .ok_or_else(|| "主控连接尚未就绪".to_string())?;
     // 录制中的输入日志与视频共用同一条会话时间轴。
     shared.recording.lock().unwrap().log_input(&events);
     let message = Message::Input(InputBatch { events });
-    if !send_tunnel_json(&out, control.session, &message) {
+    if !send_tunnel_json(&out, session, &message) {
         return Err("主控连接已断开".into());
     }
     Ok(())
@@ -4752,9 +4760,14 @@ async fn set_ca_path(
     let normalized = path
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    if let Some(value) = &normalized {
-        screenwall_agent::ca::load_roots(std::path::Path::new(value))
-            .map_err(|error| format!("读取 CA 证书失败: {error:#}"))?;
+    if let Some(value) = normalized.clone() {
+        // 读证书并解析是阻塞 IO，放到阻塞线程池。
+        tauri::async_runtime::spawn_blocking(move || {
+            screenwall_agent::ca::load_roots(std::path::Path::new(&value))
+        })
+        .await
+        .map_err(|error| format!("读取 CA 证书任务失败: {error}"))?
+        .map_err(|error| format!("读取 CA 证书失败: {error:#}"))?;
     }
     {
         let mut config = shared.config.write().await;
@@ -5766,7 +5779,7 @@ mod tests {
             quality: 0,
             codec: VideoCodec::Mjpeg,
             display: 0,
-            displays: Vec::new(),
+            displays: Arc::new(Vec::new()),
             audio_enabled: false,
             audio_id: None,
             audio_rate: 0,
@@ -6207,7 +6220,7 @@ async fn handle_view_binary(app: &AppHandle, shared: &Arc<Shared>, data: &[u8]) 
                             if current.session == header.session
                                 && current.client_token == control.client_token
                             {
-                                current.displays = list.displays.clone();
+                                current.displays = Arc::new(list.displays.clone());
                                 Some(current.clone())
                             } else {
                                 None
@@ -6320,6 +6333,16 @@ async fn handle_view_binary(app: &AppHandle, shared: &Arc<Shared>, data: &[u8]) 
             }
             let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
             let h264 = frame.codec == FrameCodec::H264;
+            // 前缀直接拼进同一个 String，少一次整段 base64 的复制。
+            let data_url = if h264 {
+                String::new()
+            } else {
+                const PREFIX: &str = "data:image/jpeg;base64,";
+                let mut url = String::with_capacity(PREFIX.len() + encoded.len());
+                url.push_str(PREFIX);
+                url.push_str(&encoded);
+                url
+            };
             let event = ControlFrameEvent {
                 device_id: control.device_id.clone(),
                 session: header.session,
@@ -6331,17 +6354,9 @@ async fn handle_view_binary(app: &AppHandle, shared: &Arc<Shared>, data: &[u8]) 
                 height: control.height,
                 fps: control.fps,
                 bytes: payload.len(),
-                codec: if h264 {
-                    "h264".to_string()
-                } else {
-                    "jpeg".to_string()
-                },
+                codec: if h264 { "h264" } else { "jpeg" },
                 keyframe: frame.is_keyframe(),
-                data_url: if h264 {
-                    String::new()
-                } else {
-                    format!("data:image/jpeg;base64,{encoded}")
-                },
+                data_url,
                 data: if h264 { encoded } else { String::new() },
             };
             let _ = app.emit("control-frame", event);

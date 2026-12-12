@@ -12,7 +12,7 @@ use screenwall_server::auth::{hash_password, hash_token, valid_password, valid_u
 use screenwall_server::config::{Config, LimitsConfig, TlsConfig, UpdateConfig, WebrtcConfig};
 use screenwall_server::db::Db;
 use screenwall_server::state::AppState;
-use screenwall_server::tls::{self, PeerAddr, TlsListener};
+use screenwall_server::tls::{self, NoDelayListener, PeerAddr, TlsListener};
 use screenwall_server::update::UpdateState;
 use tracing_subscriber::EnvFilter;
 
@@ -259,7 +259,7 @@ async fn run(
                     "关闭"
                 }
             );
-            serve(listener, app).await
+            serve(NoDelayListener::new(listener), app).await
         }
     }
 }

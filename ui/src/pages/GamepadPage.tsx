@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Gamepad2, RefreshCw } from "lucide-react";
 import {
   DEFAULT_PAD_MAPPING,
@@ -128,6 +128,8 @@ export default function GamepadPage({ active, notify }: PageProps) {
   const [overrides, setOverrides] = useState<Record<number, PadMapping>>({});
   const [busySlot, setBusySlot] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // 上一次快照：手柄没动时轮询结果完全相同，不必 setState 重渲染。
+  const lastPadsRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!active) return;
@@ -136,14 +138,19 @@ export default function GamepadPage({ active, notify }: PageProps) {
       try {
         const next = await getPadDiagnostics();
         if (!alive) return;
-        setPads(next);
+        const snapshot = JSON.stringify(next);
+        if (snapshot !== lastPadsRef.current) {
+          lastPadsRef.current = snapshot;
+          setPads(next);
+        }
         setError(null);
       } catch (reason) {
         if (alive) setError(errorLine(reason));
       }
     };
     void tick();
-    const timer = window.setInterval(tick, 100);
+    // 诊断页只是看输入，250ms 足够跟手，比 100ms 少 60% 的 IPC。
+    const timer = window.setInterval(tick, 250);
     return () => {
       alive = false;
       window.clearInterval(timer);

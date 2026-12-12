@@ -146,6 +146,7 @@ export default function SettingsPage({
   onLogout,
   busy,
   openAbout,
+  active,
 }: SettingsPageProps) {
   const [activeSection, setActiveSection] = useState<SectionKey>("account");
   const [serverUrl, setServerUrl] = useState(account.serverUrl);
@@ -210,6 +211,9 @@ export default function SettingsPage({
 
   const copiedTimer = useRef<number | null>(null);
   const loadSeq = useRef(0);
+  // 配对码的绝对到期时间：倒计时只在页面活跃时跑，隐藏期间不累积误差。
+  const pairingDeadlineRef = useRef(0);
+  const pairingCodeRef = useRef<string | null>(null);
 
   useEffect(() => {
     setServerUrl(account.serverUrl);
@@ -344,32 +348,64 @@ export default function SettingsPage({
     };
   }, [direct?.enabled, direct?.port]);
 
-  // 配对码倒计时：本地每秒递减，归零后向后端要一次最新状态。
+  // 配对码有效期来自后端：配对码变化或后端刷新了有效期时，重新锚定
+  // 绝对到期时间；本地每秒递减只改 state，不会把 deadline 往后推。
   useEffect(() => {
-    if (!direct?.enabled || !direct.pairingCode) return;
-    if (direct.pairingExpiresIn <= 0) {
-      let alive = true;
+    if (!direct?.enabled || !direct.pairingCode) {
+      pairingDeadlineRef.current = 0;
+      pairingCodeRef.current = null;
+      return;
+    }
+    const now = Date.now();
+    const expected =
+      pairingDeadlineRef.current > 0
+        ? Math.max(0, Math.ceil((pairingDeadlineRef.current - now) / 1000))
+        : 0;
+    const codeChanged = pairingCodeRef.current !== direct.pairingCode;
+    // 容差 2 秒：主线程偶尔被卡住时，本地 tick 的 state 会比 deadline
+    // 推算值小一两秒，不能把它误判成后端刷新而把倒计时往后推。
+    if (codeChanged || direct.pairingExpiresIn > expected + 2) {
+      pairingDeadlineRef.current =
+        now + Math.max(0, direct.pairingExpiresIn) * 1000;
+    }
+    pairingCodeRef.current = direct.pairingCode;
+  }, [direct?.enabled, direct?.pairingCode, direct?.pairingExpiresIn]);
+
+  // 配对码倒计时：只在设置页活跃时每秒刷新；隐藏时停表，回来立即按
+  // 绝对到期时间校正一次。归零后向后端要一次最新状态。
+  useEffect(() => {
+    if (!active || !direct?.enabled || !direct.pairingCode) return;
+    let alive = true;
+    let timer: number | null = null;
+    let expired = false;
+    const tick = () => {
+      const deadline = pairingDeadlineRef.current;
+      if (deadline <= 0) return;
+      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setDirect((current) => {
+        if (!current || current.pairingExpiresIn === remaining) return current;
+        return { ...current, pairingExpiresIn: remaining };
+      });
+      if (remaining > 0 || expired) return;
+      expired = true;
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
       getDirectState()
         .then((state) => {
           if (alive) setDirect(state);
         })
         .catch(() => {});
-      return () => {
-        alive = false;
-      };
-    }
-    const timer = window.setTimeout(() => {
-      setDirect((current) =>
-        current
-          ? {
-              ...current,
-              pairingExpiresIn: Math.max(0, current.pairingExpiresIn - 1),
-            }
-          : current,
-      );
-    }, 1000);
-    return () => window.clearTimeout(timer);
-  }, [direct?.enabled, direct?.pairingCode, direct?.pairingExpiresIn]);
+    };
+    // 回到页面立刻补一次，隐藏期间被节流的秒数不会显示错。
+    tick();
+    if (!expired) timer = window.setInterval(tick, 1000);
+    return () => {
+      alive = false;
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [active, direct?.enabled, direct?.pairingCode]);
 
   useEffect(() => {
     return () => {

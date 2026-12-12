@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useRef,
@@ -25,7 +26,6 @@ import {
   setGroupOptions,
   startGroup,
   stopGroup,
-  subscribeGroupFrame,
   subscribeGroupState,
   type GroupQuality,
   type GroupStateEvent,
@@ -34,6 +34,11 @@ import {
 import DesktopPreview from "../components/DesktopPreview";
 import { EmptyState, Segmented, Switch } from "../components/ui";
 import { errorLine } from "../errors";
+import {
+  clearGroupFrame,
+  clearGroupFrames,
+  useGroupFrame,
+} from "../liveFrames";
 import {
   LOCAL_ONLY_KEYS,
   MOUSE_BUTTONS,
@@ -75,13 +80,6 @@ const MEMBER_STATE_LABEL: Record<GroupStateEvent["state"], string> = {
 function latencyText(device: DeviceView): string {
   if (device.latency === undefined) return "在线";
   return `${device.latency} ms`;
-}
-
-function removeKey<T>(record: Record<string, T>, key: string): Record<string, T> {
-  if (!(key in record)) return record;
-  const next = { ...record };
-  delete next[key];
-  return next;
 }
 
 /**
@@ -281,6 +279,72 @@ function GroupInputOverlay({
   );
 }
 
+/**
+ * 群控画面：每张卡片只订阅自己 deviceId 的帧，帧更新不再触发整页重渲染。
+ */
+const GroupLivePreview = memo(
+  function GroupLivePreview({
+    device,
+    member,
+    token,
+    enabled,
+    running,
+    syncKeyboard,
+    sendRemote,
+  }: {
+    device: DeviceView;
+    member: GroupStateEvent | undefined;
+    token: number;
+    enabled: boolean;
+    running: boolean;
+    syncKeyboard: boolean;
+    sendRemote: (deviceId: string, events: InputEvent[]) => void;
+  }) {
+    const frame = useGroupFrame(device.id, token, enabled && device.online);
+    const canInject =
+      running &&
+      syncKeyboard &&
+      member?.state === "live" &&
+      Boolean(frame) &&
+      (member?.width ?? 0) > 0 &&
+      (member?.height ?? 0) > 0;
+
+    return (
+      <div className="group-preview-stage">
+        <DesktopPreview
+          device={device}
+          live={member?.state === "live"}
+          frame={frame ?? undefined}
+          hint={
+            member && member.state !== "live"
+              ? (member.message ?? undefined)
+              : undefined
+          }
+        />
+        {canInject && member && (
+          <GroupInputOverlay
+            deviceId={device.id}
+            width={member.width}
+            height={member.height}
+            sendRemote={sendRemote}
+          />
+        )}
+      </div>
+    );
+  },
+  (prev, next) =>
+    prev.device.id === next.device.id &&
+    prev.device.name === next.device.name &&
+    prev.device.os === next.device.os &&
+    prev.device.online === next.device.online &&
+    prev.member === next.member &&
+    prev.token === next.token &&
+    prev.enabled === next.enabled &&
+    prev.running === next.running &&
+    prev.syncKeyboard === next.syncKeyboard &&
+    prev.sendRemote === next.sendRemote,
+);
+
 export default function GroupPage({
   devices,
   selectedIds,
@@ -298,7 +362,11 @@ export default function GroupPage({
   const [memberStates, setMemberStates] = useState<
     Record<string, GroupStateEvent>
   >({});
-  const [frames, setFrames] = useState<Record<string, string>>({});
+  // 当前群控会话号；画面订阅按它隔离，换一轮会话不会读到旧帧。
+  const [liveToken, setLiveToken] = useState(0);
+  const [pageHidden, setPageHidden] = useState(() => document.hidden);
+  // 最小化导致的暂停：恢复可见时自动重开一次群控。
+  const resumeOnShowRef = useRef(false);
 
   const tokenRef = useRef(0);
   const broadcastRef = useRef(broadcastInput);
@@ -313,29 +381,29 @@ export default function GroupPage({
   );
   const onlineSelected = selectedDevices.filter((device) => device.online);
   const onlineSelectedKey = onlineSelected.map((device) => device.id).join(",");
+  // 恢复回调里要用最新选择，但又不想让选择变化触发自动重开。
+  const onlineSelectedRef = useRef(onlineSelected);
+  onlineSelectedRef.current = onlineSelected;
 
-  // 后端的群控状态与画面帧；只接受当前批次，避免旧页面的残留事件。
+  useEffect(() => {
+    const onVisibility = () => setPageHidden(document.hidden);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () =>
+      document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  // 群控状态只接受当前批次；画面帧由 liveFrames 按设备分发，每张卡片
+  // 只订阅自己的 deviceId，不再在这里整页 setFrames。
   useEffect(() => {
     if (!isTauri) return;
     const offState = subscribeGroupState((event) => {
       if (event.token !== tokenRef.current) return;
       setMemberStates((prev) => ({ ...prev, [event.deviceId]: event }));
       if (event.state !== "live") {
-        setFrames((prev) => removeKey(prev, event.deviceId));
+        clearGroupFrame(event.deviceId, event.token);
       }
     });
-    const offFrame = subscribeGroupFrame((event) => {
-      if (event.token !== tokenRef.current) return;
-      setFrames((prev) =>
-        prev[event.deviceId] === event.dataUrl
-          ? prev
-          : { ...prev, [event.deviceId]: event.dataUrl },
-      );
-    });
-    return () => {
-      offState();
-      offFrame();
-    };
+    return offState;
   }, []);
 
   // 离开页面即停止群控，被控端会话一并关闭。
@@ -345,15 +413,84 @@ export default function GroupPage({
   // 传输、进 WebView，用户点别处就会卡。
   useEffect(() => {
     if (active) return;
+    // 切到别的页面不自动恢复；顺手取消「最小化恢复」的待办。
+    resumeOnShowRef.current = false;
     const current = tokenRef.current;
     tokenRef.current = 0;
+    setLiveToken(0);
     if (current > 0) {
       void stopGroup(current).catch(() => {});
       setRunning(false);
-      setFrames({});
+      clearGroupFrames();
       setMemberStates({});
     }
   }, [active]);
+
+  // 最小化到托盘时把群控会话停掉，别让多路画面在后台继续编码、传输。
+  // 恢复可见后由下面的 effect 用当前选择自动重开。
+  useEffect(() => {
+    if (!active || !pageHidden || !running) return;
+    resumeOnShowRef.current = true;
+    const current = tokenRef.current;
+    tokenRef.current = 0;
+    setLiveToken(0);
+    if (current > 0) void stopGroup(current).catch(() => {});
+    setRunning(false);
+    setMemberStates({});
+    clearGroupFrames();
+  }, [active, pageHidden, running]);
+
+  // 从最小化恢复：重新发起同一批设备的群控（被控端可能再次弹授权）。
+  // 只在「最小化时确实在运行」的情况下触发一次，避免和 handleStart 重复开启。
+  useEffect(() => {
+    if (!active || pageHidden || !resumeOnShowRef.current) return;
+    resumeOnShowRef.current = false;
+    const currentSelection = onlineSelectedRef.current;
+    if (currentSelection.length === 0) return;
+    const ids = currentSelection.map((device) => device.id);
+    let cancelled = false;
+    setBusy(true);
+    void (async () => {
+      try {
+        const next = await startGroup(ids, QUALITY_OPTIONS[qualityRef.current]);
+        if (next <= 0) return;
+        if (cancelled) {
+          // 还没回到前台就又切走了：把刚建立的会话收掉。
+          void stopGroup(next).catch(() => {});
+          return;
+        }
+        tokenRef.current = next;
+        setLiveToken(next);
+        selectionRef.current = ids.join(",");
+        setRunning(true);
+        setMemberStates(
+          Object.fromEntries(
+            ids.map((id) => [
+              id,
+              {
+                token: next,
+                deviceId: id,
+                state: "connecting" as const,
+                message: "等待被控端授权…",
+                width: 0,
+                height: 0,
+              },
+            ]),
+          ),
+        );
+        notify("已恢复群控预览", "info");
+      } catch (error) {
+        if (!cancelled) notify(`恢复群控失败：${errorLine(error)}`, "error");
+      } finally {
+        if (!cancelled) setBusy(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // onlineSelected 通过 ref 读取最新值，不参与依赖，避免选择变化时重复重开。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, pageHidden]);
 
   useEffect(
     () => () => {
@@ -376,10 +513,11 @@ export default function GroupPage({
 
   function resetRunState() {
     tokenRef.current = 0;
+    setLiveToken(0);
     selectionRef.current = null;
     setRunning(false);
     setMemberStates({});
-    setFrames({});
+    clearGroupFrames();
   }
 
   async function handleStart() {
@@ -403,6 +541,7 @@ export default function GroupPage({
         return;
       }
       tokenRef.current = next;
+      setLiveToken(next);
       selectionRef.current = onlineSelectedKey;
       setRunning(true);
       // 后端在 open 请求发出前就推送了「等待授权」，那时 token 还没回到前端，
@@ -422,7 +561,7 @@ export default function GroupPage({
           ]),
         ),
       );
-      setFrames({});
+      clearGroupFrames();
       notify(
         `已向 ${onlineSelected.length} 台设备发起群控，请在被控端确认授权`,
         "info",
@@ -462,6 +601,7 @@ export default function GroupPage({
       .then((next) => {
         if (cancelled || next <= 0) return;
         tokenRef.current = next;
+        setLiveToken(next);
       })
       .catch((error) => {
         if (!cancelled) notify(errorLine(error), "error");
@@ -520,6 +660,8 @@ export default function GroupPage({
   }
 
   function removeSelection(id: string, name: string) {
+    // 卡片卸载后不会再有人看这路画面，顺手清掉它的缓存。
+    clearGroupFrame(id, tokenRef.current);
     setSelectedIds(selectedIds.filter((item) => item !== id));
     notify(`已将「${name}」移出群控`, "info");
   }
@@ -713,14 +855,6 @@ export default function GroupPage({
               <div className="group-preview-row" data-cols={columns}>
                 {selectedDevices.map((device) => {
                   const member = memberStates[device.id];
-                  const frame = device.online ? frames[device.id] : undefined;
-                  const canInject =
-                    running &&
-                    syncKeyboard &&
-                    member?.state === "live" &&
-                    frame &&
-                    member.width > 0 &&
-                    member.height > 0;
                   return (
                     <article
                       className={`group-preview ${
@@ -728,26 +862,15 @@ export default function GroupPage({
                       }`}
                       key={device.id}
                     >
-                      <div className="group-preview-stage">
-                        <DesktopPreview
-                          device={device}
-                          live={member?.state === "live"}
-                          frame={frame}
-                          hint={
-                            member && member.state !== "live"
-                              ? (member.message ?? undefined)
-                              : undefined
-                          }
-                        />
-                        {canInject && (
-                          <GroupInputOverlay
-                            deviceId={device.id}
-                            width={member.width}
-                            height={member.height}
-                            sendRemote={sendRemote}
-                          />
-                        )}
-                      </div>
+                      <GroupLivePreview
+                        device={device}
+                        member={member}
+                        token={liveToken}
+                        enabled={active && !pageHidden}
+                        running={running}
+                        syncKeyboard={syncKeyboard}
+                        sendRemote={sendRemote}
+                      />
                       <div className="group-preview-foot">
                         <div className="group-preview-copy">
                           <strong title={device.name}>{device.name}</strong>

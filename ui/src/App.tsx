@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Info, Loader2 } from "lucide-react";
 import {
   answerControlRequest,
@@ -49,6 +49,13 @@ import type {
   ToastMessage,
   ToastTone,
 } from "./types";
+
+// 这三个页面的源文件不归本路改动（另一路在改），不能直接给它们的默认导出
+// 包 memo；在调用处包一层效果相同：props 浅比较不变时跳过隐藏页的重渲染。
+// （ControlPage 已在自身文件里 memo。）
+const MemoWallPage = memo(WallPage);
+const MemoGroupPage = memo(GroupPage);
+const MemoFilesPage = memo(FilesPage);
 
 const EMPTY_ACCOUNT: AccountView = {
   serverUrl: "http://127.0.0.1:8787",
@@ -112,6 +119,122 @@ export default function App() {
       setToasts((current) => current.filter((toast) => toast.id !== id));
     }, 3600);
   }, []);
+
+  // 这些回调会传给保活页面：用 useCallback 稳定引用，配合页面的 memo，
+  // 避免 toast/设备推送让隐藏页跟着重渲染。定义必须放在下面的 effect 之前
+  // （effect 的依赖数组会在渲染期间读到它们）。
+  const navigate = useCallback(
+    (next: PageKey) => {
+      if (next === page) return;
+      // 控制页和文件页共用同一条远程会话：两者之间来回切换都保持连接，
+      // 其他跳转断开，避免画面在后台一直跑。
+      const keepSession =
+        (page === "control" && next === "files") ||
+        (page === "files" && next === "control");
+      if (!keepSession && (page === "control" || page === "files")) {
+        void stopActiveSession();
+      }
+      setPage(next);
+      setVisited((current) => {
+        if (current.has(next)) return current;
+        const copy = new Set(current);
+        copy.add(next);
+        return copy;
+      });
+    },
+    [page],
+  );
+
+  const openDevice = useCallback(
+    (id: string, fallback?: DeviceView) => {
+      // 直连设备用合成 ID（`direct:ip:port`），不在账号设备列表里，
+      // 会话已经由 connectDirect 建好，控制页会复用它。
+      //
+      // `fallback`：设备刚被服务器按识别码解析出来。服务器已经确认它属于本账号
+      // 且在线，但设备列表是服务端异步推送的，此刻本地列表里可能还没有它 ——
+      // 先把它补进列表，否则控制页会把它当成「列表里查不到的设备」。
+      const device = devices.find((item) => item.id === id);
+      if (!device && !isDirectDeviceId(id)) {
+        if (!fallback) {
+          notify("设备不存在或已被移除", "error");
+          return;
+        }
+        setDevices((current) =>
+          current.some((item) => item.id === id) ? current : [...current, fallback],
+        );
+      }
+      setActiveId(id);
+      setPage("control");
+    },
+    [devices, notify],
+  );
+
+  const toggleSelect = useCallback((id: string) => {
+    setSelectedIds((current) =>
+      current.includes(id)
+        ? current.filter((item) => item !== id)
+        : [...current, id],
+    );
+  }, []);
+
+  const clearSelection = useCallback(() => setSelectedIds([]), []);
+
+  const selectForGroup = useCallback((ids: string[]) => {
+    setSelectedIds(ids);
+    setPage("group");
+  }, []);
+
+  const openDevices = useCallback(() => navigate("devices"), [navigate]);
+  const openWall = useCallback(() => navigate("wall"), [navigate]);
+  const handleGroup = useCallback(
+    () => selectForGroup(selectedIds),
+    [selectForGroup, selectedIds],
+  );
+
+  const openFiles = useCallback(
+    (deviceId?: string) => {
+      if (deviceId) setActiveId(deviceId);
+      navigate("files");
+    },
+    [navigate],
+  );
+
+  const handleLogout = useCallback(async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await stopActiveSession();
+      const next = await apiLogout();
+      setAccount(next);
+      setDevices([]);
+      setPage("wall");
+      setActiveId(null);
+      setSelectedIds([]);
+    } catch (error) {
+      notify(errorLine(error), "error");
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, notify]);
+
+  // 连接码会话没有屏幕墙：返回键直接退出，而不是去一个不存在的页面。
+  const quick = Boolean(account?.quick);
+  const handleControlBack = useCallback(() => {
+    if (quick) {
+      void handleLogout();
+    } else {
+      navigate("wall");
+    }
+  }, [quick, handleLogout, navigate]);
+  const handleControlFiles = useCallback(() => {
+    if (!quick) navigate("files");
+  }, [quick, navigate]);
+
+  // 展开成稳定 props（memo 页面浅比较时不会被新对象抵消）。
+  const common = useMemo(
+    () => ({ account: account ?? EMPTY_ACCOUNT, devices, notify }),
+    [account, devices, notify],
+  );
 
   useEffect(() => {
     let alive = true;
@@ -301,7 +424,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [page]);
+  }, [page, navigate]);
 
   async function handleLogin(input: {
     serverUrl: string;
@@ -462,75 +585,6 @@ export default function App() {
     };
   }, []);
 
-  async function handleLogout() {
-    if (busy) return;
-    setBusy(true);
-    try {
-      await stopActiveSession();
-      const next = await apiLogout();
-      setAccount(next);
-      setDevices([]);
-      setPage("wall");
-      setActiveId(null);
-      setSelectedIds([]);
-    } catch (error) {
-      notify(errorLine(error), "error");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function openDevice(id: string, fallback?: DeviceView) {
-    // 直连设备用合成 ID（`direct:ip:port`），不在账号设备列表里，
-    // 会话已经由 connectDirect 建好，控制页会复用它。
-    //
-    // `fallback`：设备刚被服务器按识别码解析出来。服务器已经确认它属于本账号
-    // 且在线，但设备列表是服务端异步推送的，此刻本地列表里可能还没有它 ——
-    // 先把它补进列表，否则控制页会把它当成「列表里查不到的设备」。
-    const device = devices.find((item) => item.id === id);
-    if (!device && !isDirectDeviceId(id)) {
-      if (!fallback) {
-        notify("设备不存在或已被移除", "error");
-        return;
-      }
-      setDevices((current) =>
-        current.some((item) => item.id === id) ? current : [...current, fallback],
-      );
-    }
-    setActiveId(id);
-    setPage("control");
-  }
-
-  function toggleSelect(id: string) {
-    setSelectedIds((current) =>
-      current.includes(id)
-        ? current.filter((item) => item !== id)
-        : [...current, id],
-    );
-  }
-
-  function navigate(next: PageKey) {
-    if (next === page) return;
-    // 控制页和文件页共用同一条远程会话：只有「控制 → 文件」保持连接，
-    // 其他跳转都断开，避免画面在后台一直跑。
-    const keepSession = page === "control" && next === "files";
-    if (!keepSession && (page === "control" || page === "files")) {
-      void stopActiveSession();
-    }
-    setPage(next);
-    setVisited((current) => {
-      if (current.has(next)) return current;
-      const copy = new Set(current);
-      copy.add(next);
-      return copy;
-    });
-  }
-
-  function selectForGroup(ids: string[]) {
-    setSelectedIds(ids);
-    setPage("group");
-  }
-
   /** 侧栏底部的直连开关。 */
   async function toggleDirect() {
     if (!account?.local) {
@@ -579,8 +633,6 @@ export default function App() {
     );
   }
 
-  const common = { account, devices, notify };
-  const quick = Boolean(account.quick);
   const activeDevice =
     devices.find((device) => device.id === activeId) ?? null;
   // 直连设备的合成 ID 不在设备列表里，但控制页能复用已有会话，不能回退到屏幕墙。
@@ -608,24 +660,21 @@ export default function App() {
         return <RemotePage {...common} active={active} onOpenDevice={openDevice} />;
       case "wall":
         return (
-          <WallPage
+          <MemoWallPage
             {...common}
             active={active}
             selectedIds={selectedIds}
             onToggleSelect={toggleSelect}
-            onClearSelection={() => setSelectedIds([])}
+            onClearSelection={clearSelection}
             onOpenDevice={openDevice}
-            onGroup={() => selectForGroup(selectedIds)}
-            onFiles={(deviceId) => {
-              if (deviceId) setActiveId(deviceId);
-              navigate("files");
-            }}
-            onDevices={() => navigate("devices")}
+            onGroup={handleGroup}
+            onFiles={openFiles}
+            onDevices={openDevices}
           />
         );
       case "group":
         return (
-          <GroupPage
+          <MemoGroupPage
             {...common}
             active={active}
             selectedIds={selectedIds}
@@ -635,11 +684,11 @@ export default function App() {
         );
       case "files":
         return (
-          <FilesPage
+          <MemoFilesPage
             {...common}
             active={active}
             initialDeviceId={activeId}
-            onOpenWall={() => navigate("wall")}
+            onOpenWall={openWall}
           />
         );
       case "devices":
@@ -666,16 +715,8 @@ export default function App() {
             {...common}
             active={active}
             deviceId={controlDeviceId}
-            onBack={() => {
-              if (quick) {
-                void handleLogout();
-              } else {
-                navigate("wall");
-              }
-            }}
-            onFiles={() => {
-              if (!quick) navigate("files");
-            }}
+            onBack={handleControlBack}
+            onFiles={handleControlFiles}
             onOpenDevice={openDevice}
           />
         ) : null;

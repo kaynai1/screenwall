@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -92,6 +93,7 @@ import {
   subscribeControlVolume,
   subscribeControlVolumeError,
   subscribePadBattery,
+  type ActiveControl,
   type AudioSource,
   type ConnectionQuality,
   type ControlFrameEvent,
@@ -452,7 +454,7 @@ function newH264State(): H264State {
   };
 }
 
-export default function ControlPage({
+function ControlPage({
   devices,
   deviceId,
   active,
@@ -475,6 +477,9 @@ export default function ControlPage({
   // 用 ref 让定时器读到最新值。
   const liveRef = useRef(videoWanted);
   liveRef.current = videoWanted;
+  // 保活的隐藏页（例如切到文件页）不能继续跑质量轮询/统计定时器。
+  const activeRef = useRef(active);
+  activeRef.current = active;
   // 账号设备列表里能查到的设备；直连设备用合成 ID，不在这里。
   const listedDevice = devices.find((item) => item.id === deviceId);
   const direct = isDirectDeviceId(deviceId);
@@ -523,8 +528,6 @@ export default function ControlPage({
   const [dockCollapsed, setDockCollapsed] = useState(initialDock.collapsed);
   const [dockDragging, setDockDragging] = useState(false);
   const dockRef = useRef<HTMLDivElement | null>(null);
-  const dockPositionRef = useRef(dockPosition);
-  dockPositionRef.current = dockPosition;
   const dockLongPress = useRef(0);
   const dockDrag = useRef<{
     dx: number;
@@ -532,6 +535,13 @@ export default function ControlPage({
     moving: boolean;
     pointerId: number;
   } | null>(null);
+  const dockPositionRef = useRef(dockPosition);
+  // 拖动期间位置只写 ref、直接改 DOM，不走 state；此时别让普通渲染把
+  // ref 覆盖回旧的 state 值。
+  if (!dockDrag.current?.moving) dockPositionRef.current = dockPosition;
+  // 拖动位置用 rAF 合并后再写 DOM，避免每个 pointermove 都触发整页渲染。
+  const dockRafRef = useRef<number | null>(null);
+  const dockPendingRef = useRef<DockPosition | null>(null);
   const suppressDockClick = useRef(false);
   const [sideOpen, setSideOpen] = useState(true);
   const [stageTone, setStageTone] = useState<StageTone>(readStageTone);
@@ -625,6 +635,12 @@ export default function ControlPage({
   const stageRef = useRef<HTMLDivElement | null>(null);
   // 解码出来的原始画面（远端分辨率），每次重绘按 cover/contain 缩放贴到可见画布。
   const h264SrcRef = useRef<HTMLCanvasElement | null>(null);
+  // 2D context 缓存：每帧 getContext 没必要，canvas 改尺寸也不会让 context 失效。
+  const h264SrcCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const screenCtxRef = useRef<{
+    canvas: HTMLCanvasElement;
+    context: CanvasRenderingContext2D;
+  } | null>(null);
   const h264Ref = useRef<H264State>(newH264State());
   const paintH264Ref = useRef<() => void>(() => {});
   const videoCodecRef = useRef<"mjpeg" | "h264">("mjpeg");
@@ -639,6 +655,14 @@ export default function ControlPage({
 
   // ---- 键鼠注入 ----------------------------------------------------
   const inputLayerRef = useRef<HTMLDivElement | null>(null);
+  // 输入层 rect 缓存：mousemove 不再每次都 getBoundingClientRect（强制布局），
+  // 只在 resize / 全屏 / 布局变化和 pointerdown 时刷新。
+  const inputRectRef = useRef<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
   const controlTokenRef = useRef(0);
   const keyboardOnRef = useRef(keyboardOn);
   const mouseOnRef = useRef(mouseOn);
@@ -707,21 +731,23 @@ export default function ControlPage({
     }
   }, []);
 
-  const flushMove = useCallback(() => {
-    moveRafRef.current = null;
-    const abs = pendingMoveRef.current;
-    pendingMoveRef.current = null;
-    if (!abs || !mouseOnRef.current) return;
-    // 高刷屏上 rAF 可能超过 60Hz，这里再按 16ms 节流，保证最多约 60 次/秒。
-    const now = performance.now();
-    if (now - lastMoveSentAtRef.current < 16) {
-      pendingMoveRef.current = abs;
-      moveRafRef.current = window.requestAnimationFrame(flushMove);
-      return;
+  /** 量一次输入层并缓存视口坐标：mousemove 不再触发强制布局。 */
+  const refreshInputRect = useCallback(() => {
+    const layer = inputLayerRef.current;
+    if (!layer) {
+      inputRectRef.current = null;
+      return null;
     }
-    lastMoveSentAtRef.current = now;
-    sendInput([{ k: "move", abs }]);
-  }, [sendInput]);
+    const rect = layer.getBoundingClientRect();
+    const cached = {
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    inputRectRef.current = cached;
+    return cached;
+  }, []);
 
   /**
    * 把视口坐标映射为画面 0..1 归一化坐标。
@@ -733,10 +759,8 @@ export default function ControlPage({
       clientY: number,
       clampToImage = true,
     ): [number, number] | null => {
-      const layer = inputLayerRef.current;
-      if (!layer) return null;
-      const rect = layer.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return null;
+      const rect = inputRectRef.current ?? refreshInputRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return null;
 
       const { width: frameW, height: frameH } = frameStatsRef.current;
       // 铺满按较大的比例放大，超出舞台的部分被裁掉；适应按较小的比例完整显示。
@@ -750,8 +774,27 @@ export default function ControlPage({
         clampToImage,
       );
     },
-    [],
+    [refreshInputRect],
   );
+
+  const flushMove = useCallback(() => {
+    moveRafRef.current = null;
+    const point = pendingMoveRef.current;
+    pendingMoveRef.current = null;
+    if (!point || !mouseOnRef.current) return;
+    // 高刷屏上 rAF 可能超过 60Hz，这里再按 16ms 节流，保证最多约 60 次/秒。
+    const now = performance.now();
+    if (now - lastMoveSentAtRef.current < 16) {
+      pendingMoveRef.current = point;
+      moveRafRef.current = window.requestAnimationFrame(flushMove);
+      return;
+    }
+    // 坐标换算放在 rAF 里，用缓存的输入层 rect；mousemove 本身不做布局查询。
+    const abs = pointToAbs(point[0], point[1]);
+    if (!abs) return;
+    lastMoveSentAtRef.current = now;
+    sendInput([{ k: "move", abs }]);
+  }, [pointToAbs, sendInput]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -772,10 +815,13 @@ export default function ControlPage({
   // 窗口大小变化后把工具条拉回视口内，避免拖到边缘后再也点不到。
   useEffect(() => {
     if (!fullscreen || !dockPosition) return;
-    const onResize = () =>
+    const onResize = () => {
+      // 拖动中的位置在 endDockDrag 里统一钳制，别让这里用旧 state 覆盖。
+      if (dockDrag.current?.moving) return;
       setDockPosition((current) =>
         current ? clampDock(current, dockRef.current) : current,
       );
+    };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, [fullscreen, dockPosition]);
@@ -987,6 +1033,26 @@ export default function ControlPage({
     return () => layer.removeEventListener("wheel", onWheel);
   }, [canInject, cancelPendingMove, sendInput]);
 
+  // 输入层 rect 只在布局变化时重新量：窗口缩放、进出全屏、侧栏开合。
+  // 坐标换算改在 rAF 里用缓存值，高回报率鼠标也不会每次 mousemove 都强制布局。
+  useEffect(() => {
+    if (!canInject) return;
+    const layer = inputLayerRef.current;
+    if (!layer) return;
+    refreshInputRect();
+    const observer = new ResizeObserver(() => refreshInputRect());
+    observer.observe(layer);
+    window.addEventListener("resize", refreshInputRect);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", refreshInputRect);
+    };
+  }, [canInject, refreshInputRect]);
+
+  useEffect(() => {
+    refreshInputRect();
+  }, [fullscreen, sideOpen, refreshInputRect]);
+
   // 在画面外松开鼠标时也要补发 up，避免远端按钮卡住。
   useEffect(() => {
     if (!canInject) return;
@@ -1010,12 +1076,19 @@ export default function ControlPage({
       if (moveRafRef.current !== null) {
         window.cancelAnimationFrame(moveRafRef.current);
       }
+      if (dockRafRef.current !== null) {
+        window.cancelAnimationFrame(dockRafRef.current);
+      }
     },
     [],
   );
 
   // 进入控制页时建立（或复用）控制会话，收到首帧后切到实时画面。
   useEffect(() => {
+    // 页面被保活（控制页 → 文件页等）时不建连、不订阅、不跑定时器。
+    // 回到本页时本 effect 会重跑：中转会话在下面优先复用已有会话，
+    // 真正被 App 断掉的「控制 → 屏幕墙 → 同一设备」才会重新建连。
+    if (!active) return;
     setHasFrame(false);
     hasFrameRef.current = false;
     openedRef.current = false;
@@ -1031,6 +1104,13 @@ export default function ControlPage({
     h264Ref.current = newH264State();
     videoCodecRef.current = "mjpeg";
     setVideoCodec("mjpeg");
+    // 离屏画布只留上一帧做重绘兜底：会话重进时清掉，首帧会按新尺寸重建。
+    if (h264SrcRef.current) {
+      h264SrcRef.current.width = 0;
+      h264SrcRef.current.height = 0;
+    }
+    h264SrcCtxRef.current = null;
+    screenCtxRef.current = null;
 
     if (!device) return;
     if (!device.online) {
@@ -1090,11 +1170,27 @@ export default function ControlPage({
       }
     };
 
-    /** 把远端原始画面按 cover/contain 贴到可见画布上。 */
-    const paintH264 = () => {
+    /** 可见画布的 2D context：缓存后每帧不再重新 getContext。 */
+    const screenContext = (canvas: HTMLCanvasElement) => {
+      const cached = screenCtxRef.current;
+      if (cached && cached.canvas === canvas) return cached.context;
+      const context = canvas.getContext("2d");
+      if (!context) return null;
+      screenCtxRef.current = { canvas, context };
+      return context;
+    };
+
+    /**
+     * 按 cover/contain 把来源画到可见画布。
+     * 来源既可以是 VideoFrame（实时帧），也可以是离屏画布（重绘最后一帧）。
+     */
+    const drawToScreen = (
+      source: CanvasImageSource,
+      sourceWidth: number,
+      sourceHeight: number,
+    ) => {
       const canvas = screenCanvasRef.current;
-      const source = h264SrcRef.current;
-      if (!canvas || !source || source.width === 0 || source.height === 0) return;
+      if (!canvas || sourceWidth <= 0 || sourceHeight <= 0) return;
       const dpr = window.devicePixelRatio || 1;
       const width = Math.max(1, Math.round(canvas.clientWidth * dpr));
       const height = Math.max(1, Math.round(canvas.clientHeight * dpr));
@@ -1102,15 +1198,15 @@ export default function ControlPage({
         canvas.width = width;
         canvas.height = height;
       }
-      const context = canvas.getContext("2d");
+      const context = screenContext(canvas);
       if (!context) return;
       context.clearRect(0, 0, width, height);
       const scale = (fitModeRef.current === "cover" ? Math.max : Math.min)(
-        width / source.width,
-        height / source.height,
+        width / sourceWidth,
+        height / sourceHeight,
       );
-      const drawWidth = source.width * scale;
-      const drawHeight = source.height * scale;
+      const drawWidth = sourceWidth * scale;
+      const drawHeight = sourceHeight * scale;
       context.drawImage(
         source,
         (width - drawWidth) / 2,
@@ -1118,6 +1214,13 @@ export default function ControlPage({
         drawWidth,
         drawHeight,
       );
+    };
+
+    /** 把离屏里的最后一帧按当前尺寸与填充方式重画到可见画布。 */
+    const paintH264 = () => {
+      const source = h264SrcRef.current;
+      if (!source) return;
+      drawToScreen(source, source.width, source.height);
     };
     paintH264Ref.current = paintH264;
 
@@ -1137,17 +1240,34 @@ export default function ControlPage({
       void requestVideoKeyframe(clientToken).catch(() => {});
     };
 
+    // 离屏快照的时间：正常每帧只画一次可见画布，每隔 500ms 才额外存一份
+    // 原始帧，供 resize / 切换填充方式时重绘（4K 下仍省掉约 58/60 次全尺寸绘制）。
+    let lastSnapshotAt = 0;
+
     const drawDecoded = (frame: VideoFrame) => {
       const source = h264SrcRef.current;
-      if (source) {
-        if (source.width !== frame.displayWidth || source.height !== frame.displayHeight) {
+      const canvas = screenCanvasRef.current;
+      const sizeChanged =
+        !!source &&
+        (source.width !== frame.displayWidth ||
+          source.height !== frame.displayHeight);
+      const now = performance.now();
+      if (source && (sizeChanged || !canvas || now - lastSnapshotAt > 500)) {
+        if (sizeChanged) {
           source.width = frame.displayWidth;
           source.height = frame.displayHeight;
         }
-        source.getContext("2d")?.drawImage(frame, 0, 0);
+        const sourceContext =
+          h264SrcCtxRef.current ??
+          (h264SrcCtxRef.current = source.getContext("2d"));
+        sourceContext?.drawImage(frame, 0, 0);
+        lastSnapshotAt = now;
+      }
+      // 正常路径：直接把 VideoFrame 按目标矩形画到可见画布，省掉一次全尺寸绘制。
+      if (canvas) {
+        drawToScreen(frame, frame.displayWidth, frame.displayHeight);
       }
       frame.close();
-      paintH264();
       if (!hasFrameRef.current) {
         hasFrameRef.current = true;
         setHasFrame(true);
@@ -1475,8 +1595,11 @@ export default function ControlPage({
     // 后端事件推送（control-stats）仍然生效，这里只保证「数字一定是新的」。
     let qualityTimer: number | null = null;
     const pollQuality = () => {
-      // 会话令牌还没定下来（正在复用直连会话）时不查，等下一轮。
-      if (cancelled || document.hidden || clientToken <= 0) return;
+      // 会话令牌还没定下来（正在复用直连会话）时不查，等下一轮；
+      // 页面被保活到后台（active=false）时同样不查。
+      if (cancelled || !activeRef.current || document.hidden || clientToken <= 0) {
+        return;
+      }
       void getConnectionQuality(clientToken)
         .then((next) => {
           if (!cancelled) setQuality(next);
@@ -1578,19 +1701,26 @@ export default function ControlPage({
       if (!cancelled) setClipboardOn(enabled);
     });
 
-    const statsTimer = window.setInterval(() => {
+    const tickStats = () => {
       const info = frameInfoRef.current;
       const now = performance.now();
       const elapsed = Math.max(0.25, (now - lastTickRef.current) / 1000);
       lastTickRef.current = now;
-      setFrameStats((current) => ({
-        fps: Math.round(info.count / elapsed),
-        mbps: (info.bytes * 8) / elapsed / 1_000_000,
-        width: info.width || current.width,
-        height: info.height || current.height,
-      }));
+      const fps = Math.round(info.count / elapsed);
+      const mbps = (info.bytes * 8) / elapsed / 1_000_000;
+      const width = info.width;
+      const height = info.height;
       info.count = 0;
       info.bytes = 0;
+      // 页面被保活或窗口隐藏时不 setState：数字没人看，重渲染纯属浪费。
+      // 定时器本身随本 effect 在 active=false 时已被清理。
+      if (!activeRef.current || document.hidden) return;
+      setFrameStats((current) => ({
+        fps,
+        mbps,
+        width: width || current.width,
+        height: height || current.height,
+      }));
 
       // 断流判定只在正常会话里生效：重连中/失败态由后端状态机驱动，
       // 否则会把「正在重连」覆盖成「画面停止更新」。页面被切走时帧是
@@ -1607,13 +1737,18 @@ export default function ControlPage({
         stalledRef.current = true;
         fail("画面已停止更新，请重新连接");
       }
-    }, 1000);
+    };
+    // 回到页面立即补一次，别让统计数字停在切走前那一秒。
+    tickStats();
+    const statsTimer = window.setInterval(tickStats, 1000);
 
     /** 会话已建立后的公共收尾：登记、读音量、等首帧。 */
     const onSessionReady = () => {
       if (cancelled) return;
       // 会话已建立：交给页面外登记，跳去「文件传输」时不会被断开。
       rememberSession(deviceId, clientToken);
+      // 令牌这一刻才确定（复用会话），立即补一次质量快照。
+      pollQuality();
       openedRef.current = true;
       setReconnecting(null);
       setReconnectFailed(null);
@@ -1657,7 +1792,7 @@ export default function ControlPage({
       }, 12000);
     };
 
-    /** 原有中转路径：每次进入控制页都新开一条会话。 */
+    /** 中转路径：真正需要新会话时才新开一条。 */
     const startRelay = () => {
       clientToken = ++controlTokenSeq;
       controlTokenRef.current = clientToken;
@@ -1679,40 +1814,55 @@ export default function ControlPage({
         });
     };
 
+    /** 复用已有会话：令牌必须是建会话时那个，不能自增。 */
+    const reuseSession = (existing: ActiveControl) => {
+      clientToken = existing.clientToken;
+      controlTokenRef.current = clientToken;
+      if (existing.link) setLinkMode(existing.link);
+      setP2pNote(existing.link === "relay" ? existing.p2pNote ?? null : null);
+      // welcome 可能早于本页订阅：从会话信息里补一次能力交集，避免能力永远未知。
+      if (existing.caps) {
+        peerCapsRef.current = existing.caps;
+        setPeerCaps(existing.caps);
+      }
+      // 设备信息同理：直连 welcome 事件早于订阅时从这里补。
+      if (existing.gpu || existing.ip) {
+        setDeviceInfo({
+          cpu: existing.cpu ?? 0,
+          mem: existing.mem ?? 0,
+          gpu: existing.gpu ?? "",
+          ip: existing.ip ?? "",
+        });
+      }
+      onSessionReady();
+    };
+
     // 直连（或列表里查不到的合成 ID）：会话已经由 `connect_direct` 建好，
     // 必须复用而不是再建一条（再建必然报「设备不存在」）。
-    // 中转路径保持原样：不查旧会话，直接新开一条。
+    // 中转路径也先查一次现有会话：控制页与文件页共用同一条会话，
+    // 「控制 → 文件 → 控制」直接复用；「控制 → 屏幕墙 → 同一设备」时
+    // App 已经断开会话，查不到才重新建连。
     if (!direct && listedDevice) {
-      startRelay();
+      void getControlInfo()
+        .then((existing) => {
+          if (cancelled) return;
+          if (existing && existing.deviceId === deviceId) {
+            reuseSession(existing);
+            return;
+          }
+          startRelay();
+        })
+        .catch(() => {
+          if (!cancelled) startRelay();
+        });
     } else {
       // 直连重连成功后 `shared.control` 已经换成新会话，本页 effect 被
       // `retryKey` 重跑，这里读到的就是新会话的令牌与会话号。
       void getControlInfo()
-        .then((active) => {
+        .then((existing) => {
           if (cancelled) return;
-          if (active && active.deviceId === deviceId) {
-            // 复用已有会话：令牌必须是建会话时那个，不能自增，
-            // 否则后端事件的 clientToken 过滤会全部失配。
-            clientToken = active.clientToken;
-            controlTokenRef.current = clientToken;
-            if (active.link) setLinkMode(active.link);
-            setP2pNote(active.link === "relay" ? active.p2pNote ?? null : null);
-            // 直连的 welcome 在建会话时就到了，事件早于本页订阅：
-            // 从会话信息里补一次能力交集，避免能力永远未知。
-            if (active.caps) {
-              peerCapsRef.current = active.caps;
-              setPeerCaps(active.caps);
-            }
-            // 直连 welcome 事件可能早于订阅：从会话信息补一次设备信息。
-            if (active.gpu || active.ip) {
-              setDeviceInfo({
-                cpu: active.cpu ?? 0,
-                mem: active.mem ?? 0,
-                gpu: active.gpu ?? "",
-                ip: active.ip ?? "",
-              });
-            }
-            onSessionReady();
+          if (existing && existing.deviceId === deviceId) {
+            reuseSession(existing);
             return;
           }
           fail("会话已结束，请返回后重新连接");
@@ -1787,7 +1937,7 @@ export default function ControlPage({
       // 这里不断开会话：离开页面去「文件传输」时还要继续用这条会话。
       // 真正的断开由 App 的页面跳转（stopActiveSession）或后端换会话时完成。
     };
-  }, [device?.id, device?.online, retryKey]);
+  }, [active, device?.id, device?.online, retryKey]);
 
   // 页面被切走时暂停后端推流：保活的页面只是 `display:none`，4K 帧继续经
   // Tauri 事件送进 WebView，主线程解析 base64 会让整窗点击卡好几秒。
@@ -1825,9 +1975,11 @@ export default function ControlPage({
   }, [videoCodec]);
 
   // 切换 cover / contain 立即生效，不必等下一帧到达。
+  // `hasFrame` 首次点亮时可见画布才挂载，这里用离屏快照补画第一帧，
+  // 避免远端画面静止时要等到下一帧才出现。
   useEffect(() => {
     paintH264Ref.current();
-  }, [fitMode, videoCodec]);
+  }, [fitMode, videoCodec, hasFrame]);
 
   // 声音开着时每 2 秒回报一次播放缓冲，被控端按它调整 Opus 码率。
   useEffect(() => {
@@ -1994,10 +2146,8 @@ export default function ControlPage({
 
   function queueMove(clientX: number, clientY: number) {
     if (!mouseOnRef.current) return;
-    const abs = pointToAbs(clientX, clientY);
-    if (!abs) return;
-    // 只保留最新坐标，下一帧统一发送，最多约 60 次/秒。
-    pendingMoveRef.current = abs;
+    // 只记录最新视口坐标，换算留到 rAF 里用缓存的 rect 做。
+    pendingMoveRef.current = [clientX, clientY];
     if (moveRafRef.current === null) {
       moveRafRef.current = window.requestAnimationFrame(flushMove);
     }
@@ -2012,6 +2162,8 @@ export default function ControlPage({
     if (!mouseOnRef.current) return;
     const button = MOUSE_BUTTONS[event.button];
     if (!button) return;
+    // 按下时刷新一次：布局可能在上次缓存之后变过。
+    refreshInputRect();
     // 按下位置直接随 button 事件带上，用户不必先移动鼠标。
     const abs = pointToAbs(event.clientX, event.clientY);
     cancelPendingMove();
@@ -2358,6 +2510,26 @@ export default function ControlPage({
     }
   }
 
+  /** 拖动期间绕过 React：直接改工具条的定位样式。 */
+  function paintDockPosition(position: DockPosition) {
+    const element = dockRef.current;
+    if (!element) return;
+    element.style.left = `${position.x}px`;
+    element.style.top = `${position.y}px`;
+    element.style.right = "auto";
+    element.style.bottom = "auto";
+  }
+
+  /** 同一帧内多次 pointermove 只写一次 DOM。 */
+  function scheduleDockPaint() {
+    if (dockRafRef.current !== null) return;
+    dockRafRef.current = window.requestAnimationFrame(() => {
+      dockRafRef.current = null;
+      const pending = dockPendingRef.current;
+      if (pending) paintDockPosition(pending);
+    });
+  }
+
   function onDockPointerMove(event: React.PointerEvent<HTMLDivElement>) {
     const drag = dockDrag.current;
     if (!drag?.moving) return;
@@ -2366,16 +2538,33 @@ export default function ControlPage({
       { x: event.clientX - drag.dx, y: event.clientY - drag.dy },
       dockRef.current,
     );
-    // 同步写 ref：快速拖完立刻松手时，pointerup 可能早于下一次渲染。
+    // 只更新 ref，下一帧再直接写 style；整个拖动过程不触发页面重渲染。
     dockPositionRef.current = next;
-    setDockPosition(next);
+    dockPendingRef.current = next;
+    scheduleDockPaint();
   }
 
   function endDockDrag() {
     window.clearTimeout(dockLongPress.current);
     const drag = dockDrag.current;
     dockDrag.current = null;
-    if (!drag?.moving) return;
+    if (dockRafRef.current !== null) {
+      window.cancelAnimationFrame(dockRafRef.current);
+      dockRafRef.current = null;
+    }
+    if (!drag?.moving) {
+      dockPendingRef.current = null;
+      return;
+    }
+    // 松手才把最终位置写回 state 并持久化。
+    const pending = dockPendingRef.current;
+    dockPendingRef.current = null;
+    if (pending) {
+      const final = clampDock(pending, dockRef.current);
+      dockPositionRef.current = final;
+      paintDockPosition(final);
+      setDockPosition(final);
+    }
     setDockDragging(false);
     // 拖动结束后不要再触发一次收起/展开。
     suppressDockClick.current = true;
@@ -3845,3 +4034,7 @@ export default function ControlPage({
     </div>
   );
 }
+
+// 保活页面也只有在自己的 props 真的变化时才需要重渲染：
+// App 里 toast、页面切换等状态更新不该带着控制页整页重画。
+export default memo(ControlPage);

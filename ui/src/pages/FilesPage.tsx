@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { ChangeEvent, DragEvent } from "react";
 import {
   ArrowDownLeft,
@@ -38,11 +45,11 @@ import {
   type RemoteEntry,
   type RemoteListing,
 } from "../api";
-import { sha256 } from "js-sha256";
 import { EmptyState, Progress } from "../components/ui";
 import { errorLine } from "../errors";
 import { formatBytes } from "../mock";
 import { isDirectDeviceId } from "../session";
+import { hashLocalFile } from "../shaWorker";
 import type { FilesPageProps } from "../types";
 import "./FilesPage.css";
 
@@ -50,6 +57,10 @@ import "./FilesPage.css";
 const CHUNK_BYTES = 256 * 1024;
 /** 下载保存目录（仅用于界面提示，实际路径由后端事件返回）。 */
 const DOWNLOAD_DIR_LABEL = "Downloads\\ScreenWall";
+/** 进度事件合并窗口：目录里几千个文件时，每帧都重排整张表会卡死。 */
+const PROGRESS_FLUSH_MS = 120;
+/** 传输记录上限，长会话传了几万个文件也不至于把内存和 DOM 拖垮。 */
+const HISTORY_LIMIT = 200;
 /** 浏览器预览没有真实后端，用它补一条可读的演示路径。 */
 const DEMO_SAVE_ROOT = "C:\\Users\\demo\\Downloads\\ScreenWall";
 
@@ -286,17 +297,6 @@ function readChunkBase64(file: File, offset: number, length: number): Promise<st
   });
 }
 
-/** 浏览器侧流式算 SHA256：WebView 拿不到本地绝对路径，只能读 File 内容。 */
-async function hashLocalFile(file: File): Promise<string> {
-  const hasher = sha256.create();
-  const HASH_SLICE = 4 * 1024 * 1024;
-  for (let offset = 0; offset < file.size; offset += HASH_SLICE) {
-    const buffer = await file.slice(offset, offset + HASH_SLICE).arrayBuffer();
-    hasher.update(new Uint8Array(buffer));
-  }
-  return hasher.hex();
-}
-
 function relativePath(file: File): string {
   const withPath = file as File & { webkitRelativePath?: string };
   return withPath.webkitRelativePath || file.name;
@@ -304,6 +304,261 @@ function relativePath(file: File): string {
 
 /** 从本页直接发起会话时用的令牌，和控制页的计数器错开。 */
 let transferTokenSeq = 100_000;
+
+/** 目录里的一行。memo 之后，进度刷新不会再把整张表重新 diff 一遍。 */
+const FileEntryRow = memo(function FileEntryRow({
+  entry,
+  downloadStarting,
+  onOpen,
+  onDownload,
+  onDownloadDirectory,
+}: {
+  entry: RemoteEntry;
+  downloadStarting: boolean;
+  onOpen: (path: string) => void;
+  onDownload: (entry: RemoteEntry) => void;
+  onDownloadDirectory: (entry: RemoteEntry) => void;
+}) {
+  return (
+    <div className={`files-tr ${entry.dir ? "is-dir" : ""}`} role="row">
+      <span className="files-name" role="cell">
+        {entry.dir ? (
+          <Folder size={15} strokeWidth={1.75} aria-hidden="true" />
+        ) : (
+          <FileText size={15} strokeWidth={1.75} aria-hidden="true" />
+        )}
+        {entry.dir ? (
+          <button
+            type="button"
+            className="files-entry-button"
+            onClick={() => onOpen(entry.path)}
+            title={`打开 ${entry.name}`}
+            aria-label={`打开文件夹 ${entry.name}`}
+          >
+            <span className="files-name-text">{entry.name}</span>
+            <ChevronRight size={13} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        ) : (
+          <span className="files-name-text" title={entry.name}>
+            {entry.name}
+          </span>
+        )}
+      </span>
+      <span className="files-cell-muted mono" role="cell">
+        {entry.dir ? "—" : formatBytes(entry.size)}
+      </span>
+      <span
+        className="files-cell-muted files-col-modified mono"
+        role="cell"
+      >
+        {formatModified(entry.modified)}
+      </span>
+      <span className="files-row-actions" role="cell">
+        {entry.dir ? (
+          <>
+            <button
+              type="button"
+              className="files-row-action"
+              onClick={() => onDownloadDirectory(entry)}
+              disabled={downloadStarting}
+              title={downloadStarting ? "正在展开文件夹" : "下载整个文件夹"}
+              aria-label={`下载整个文件夹 ${entry.name}`}
+            >
+              <FolderDown size={14} strokeWidth={1.75} />
+            </button>
+            <button
+              type="button"
+              className="files-row-action"
+              onClick={() => onOpen(entry.path)}
+              title="打开文件夹"
+              aria-label={`打开文件夹 ${entry.name}`}
+            >
+              <ChevronRight size={14} strokeWidth={1.75} />
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className="files-row-action"
+            onClick={() => onDownload(entry)}
+            title="下载到本机"
+            aria-label={`下载 ${entry.name}`}
+          >
+            <ArrowDownToLine size={14} strokeWidth={1.75} />
+          </button>
+        )}
+      </span>
+    </div>
+  );
+});
+
+/** 传输记录一行；记录对象只在新增时变化，memo 后老记录不再参与 diff。 */
+const HistoryRow = memo(function HistoryRow({
+  record,
+}: {
+  record: TransferRecord;
+}) {
+  return (
+    <div
+      className={`files-history-row ${record.ok ? "" : "is-failed"}`}
+      role="row"
+    >
+      <span role="cell">
+        <span
+          className={`badge ${
+            record.direction === "upload" ? "badge-blue" : "badge-muted"
+          }`}
+        >
+          {record.direction === "upload" ? (
+            <ArrowUpRight size={12} strokeWidth={1.75} aria-hidden="true" />
+          ) : (
+            <ArrowDownLeft size={12} strokeWidth={1.75} aria-hidden="true" />
+          )}
+          {record.direction === "upload" ? "上传" : "下载"}
+        </span>
+      </span>
+      <span className="files-history-name" role="cell" title={record.name}>
+        <span>{record.name}</span>
+        {!record.ok && record.message && <small>{record.message}</small>}
+      </span>
+      <span className="files-cell-muted mono" role="cell">
+        {formatBytes(record.size)}
+      </span>
+      <span
+        className="files-history-location mono"
+        role="cell"
+        title={record.location}
+      >
+        {record.location || "—"}
+      </span>
+      <span className="files-cell-muted mono" role="cell">
+        {formatClock(record.time)}
+      </span>
+      <span className="files-cell-status" role="cell">
+        <span className={`badge ${record.ok ? "" : "badge-red"}`}>
+          {record.ok ? "完成" : "失败"}
+        </span>
+      </span>
+    </div>
+  );
+});
+
+/** 下载任务卡片。一个目录几千个文件时，memo 让一次进度刷新只动一张卡。 */
+const DownloadTaskCard = memo(function DownloadTaskCard({
+  task,
+  onCancel,
+  onClose,
+  onCopyPath,
+}: {
+  task: DownloadTask;
+  onCancel: (task: DownloadTask) => void;
+  onClose: (task: DownloadTask) => void;
+  onCopyPath: (path: string) => void;
+}) {
+  const active = isDownloadActive(task.status);
+  const percent = progressPercent(
+    task.done,
+    task.total,
+    task.status === "done" || task.status === "verifying",
+  );
+  const tone = DOWNLOAD_STATUS_TONE[task.status];
+  return (
+    <div
+      className={`files-transfer-card ${active ? "is-active" : ""}`}
+      aria-live="polite"
+    >
+      <div className="files-transfer-head">
+        <span className="files-task-dir is-down" aria-hidden="true">
+          <ArrowDownLeft size={15} strokeWidth={1.75} />
+        </span>
+        <div className="files-transfer-copy">
+          <strong title={task.name}>{basename(task.name)}</strong>
+          <small>
+            <span
+              className={`badge badge-${
+                tone === "blue"
+                  ? "blue"
+                  : tone === "red"
+                    ? "red"
+                    : tone === "amber"
+                      ? "amber"
+                      : "muted"
+              }`}
+            >
+              {DOWNLOAD_STATUS_LABEL[task.status]}
+            </span>
+            {task.status === "queued" && " · 等待空闲下载位"}
+            {task.resume > 0 && task.status !== "done" && (
+              <> · 已从断点继续（{formatBytes(task.resume)}）</>
+            )}
+            {task.status === "cancelled" &&
+              task.done > 0 &&
+              " · 分片已保留，再次下载可续传"}
+            {" · 保存到 "}
+            <span
+              className="files-inline-path mono"
+              title={task.path || DOWNLOAD_DIR_LABEL}
+            >
+              {task.path || DOWNLOAD_DIR_LABEL}
+            </span>
+          </small>
+        </div>
+        {active ? (
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => onCancel(task)}
+            aria-label={`取消下载 ${basename(task.name)}`}
+          >
+            <X size={14} strokeWidth={1.75} />
+            取消
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="files-row-action"
+            onClick={() => onClose(task)}
+            title="关闭"
+            aria-label="关闭下载任务卡片"
+          >
+            <X size={14} strokeWidth={1.75} />
+          </button>
+        )}
+      </div>
+
+      <div className="files-transfer-progress">
+        <Progress value={percent} tone={tone} />
+        <span className="files-task-pct mono">{percent}%</span>
+      </div>
+
+      <div className="files-transfer-meta">
+        <span className="mono">
+          {formatBytes(task.done)} / {formatBytes(task.total)}
+        </span>
+        <span className="mono">
+          {speedLabel(task.speed, task.status === "downloading")}
+        </span>
+        {task.path && (
+          <button
+            type="button"
+            className="files-copy-button"
+            onClick={() => onCopyPath(task.path)}
+            aria-label="复制下载保存路径"
+          >
+            <Copy size={12} strokeWidth={1.75} />
+            复制路径
+          </button>
+        )}
+      </div>
+
+      {task.status === "error" && (
+        <div className="notice notice-error">
+          {task.message ?? "下载失败"}
+        </div>
+      )}
+    </div>
+  );
+});
 
 export default function FilesPage({
   devices,
@@ -372,6 +627,15 @@ export default function FilesPage({
       const token = ownTokenRef.current;
       ownTokenRef.current = null;
       if (token != null) void stopControl(token).catch(() => {});
+      // 页面卸载时清掉还没触发的进度合并定时器。
+      if (downloadPublishTimer.current !== null) {
+        window.clearTimeout(downloadPublishTimer.current);
+        downloadPublishTimer.current = null;
+      }
+      if (directoryPublishTimer.current !== null) {
+        window.clearTimeout(directoryPublishTimer.current);
+        directoryPublishTimer.current = null;
+      }
     },
     [],
   );
@@ -487,6 +751,13 @@ export default function FilesPage({
   const downloadStartingRef = useRef(false);
   // 每个任务各自算速度，避免并发任务互相干扰。
   const downloadMeters = useRef<Map<number, RateMeter>>(new Map());
+  // 显示顺序在新增 / 移除时才重排；进度刷新只按这个顺序取对象，不再 sort。
+  const downloadOrderRef = useRef<number[]>([]);
+  const downloadOrderDirtyRef = useRef(false);
+  const downloadPublishTimer = useRef<number | null>(null);
+  const directoryOrderRef = useRef<number[]>([]);
+  const directoryOrderDirtyRef = useRef(false);
+  const directoryPublishTimer = useRef<number | null>(null);
 
   /* ---------------------------------------------------------------- 记录 */
 
@@ -500,7 +771,11 @@ export default function FilesPage({
       time: Date.now(),
     };
     historySeq.current = entry.id;
-    setHistory((current) => [entry, ...current]);
+    setHistory((current) => {
+      const next = [entry, ...current];
+      // 传输记录只留最近 200 条，避免长会话无限增长。
+      return next.length > HISTORY_LIMIT ? next.slice(0, HISTORY_LIMIT) : next;
+    });
   }, []);
 
   /* ---------------------------------------------------------------- 工具 */
@@ -518,21 +793,47 @@ export default function FilesPage({
     setUploadTaskState(next);
   };
 
-  const publishDownloads = () => {
-    const tasks = Array.from(downloadTasksRef.current.values());
-    // 新任务在前，方便看到刚加入的排队任务。
-    tasks.sort((left, right) => right.startedAt - left.startedAt);
+  /** 立即把队列刷到界面；只有结构变化时才按 startedAt 重排一次。 */
+  const publishDownloadsNow = () => {
+    if (downloadPublishTimer.current !== null) {
+      window.clearTimeout(downloadPublishTimer.current);
+      downloadPublishTimer.current = null;
+    }
+    const tasks: DownloadTask[] = [];
+    for (const tid of downloadOrderRef.current) {
+      const task = downloadTasksRef.current.get(tid);
+      if (task) tasks.push(task);
+    }
+    if (downloadOrderDirtyRef.current) {
+      // 新任务在前，方便看到刚加入的排队任务。
+      tasks.sort((left, right) => right.startedAt - left.startedAt);
+      downloadOrderRef.current = tasks.map((task) => task.tid);
+      downloadOrderDirtyRef.current = false;
+    }
     setDownloadTasksState(tasks);
   };
 
+  /** 进度事件按 120ms 合并：几千个文件同时下载时只刷一次界面。 */
+  const publishDownloadsSoon = () => {
+    if (downloadPublishTimer.current !== null) return;
+    downloadPublishTimer.current = window.setTimeout(() => {
+      downloadPublishTimer.current = null;
+      publishDownloadsNow();
+    }, PROGRESS_FLUSH_MS);
+  };
+
   const commitDownload = (task: DownloadTask) => {
+    if (!downloadTasksRef.current.has(task.tid)) {
+      downloadOrderRef.current.push(task.tid);
+      downloadOrderDirtyRef.current = true;
+    }
     downloadTasksRef.current.set(task.tid, task);
     downloadMeters.current.set(task.tid, {
       lastDone: task.done,
       lastAt: performance.now(),
       rate: 0,
     });
-    publishDownloads();
+    publishDownloadsSoon();
   };
 
   const updateDownload = (
@@ -541,25 +842,54 @@ export default function FilesPage({
   ) => {
     const current = downloadTasksRef.current.get(tid);
     if (!current) return;
+    // 只替换这一项，其余任务对象保持原引用，memo 卡片可以跳过重渲染。
     downloadTasksRef.current.set(tid, { ...current, ...updater(current) });
-    publishDownloads();
+    publishDownloadsSoon();
   };
 
   const removeDownload = (tid: number) => {
     downloadTasksRef.current.delete(tid);
     downloadMeters.current.delete(tid);
-    publishDownloads();
+    downloadOrderRef.current = downloadOrderRef.current.filter(
+      (item) => item !== tid,
+    );
+    publishDownloadsNow();
   };
 
-  const publishDirectories = () => {
-    const groups = Array.from(directoryTasksRef.current.values());
-    groups.sort((left, right) => right.startedAt - left.startedAt);
+  /** 目录卡片数量少，但同样把进度事件合并，避免和文件进度互相放大。 */
+  const publishDirectoriesNow = () => {
+    if (directoryPublishTimer.current !== null) {
+      window.clearTimeout(directoryPublishTimer.current);
+      directoryPublishTimer.current = null;
+    }
+    const groups: DirectoryTask[] = [];
+    for (const group of directoryOrderRef.current) {
+      const task = directoryTasksRef.current.get(group);
+      if (task) groups.push(task);
+    }
+    if (directoryOrderDirtyRef.current) {
+      groups.sort((left, right) => right.startedAt - left.startedAt);
+      directoryOrderRef.current = groups.map((task) => task.group);
+      directoryOrderDirtyRef.current = false;
+    }
     setDirectoryTasksState(groups);
   };
 
+  const publishDirectoriesSoon = () => {
+    if (directoryPublishTimer.current !== null) return;
+    directoryPublishTimer.current = window.setTimeout(() => {
+      directoryPublishTimer.current = null;
+      publishDirectoriesNow();
+    }, PROGRESS_FLUSH_MS);
+  };
+
   const commitDirectory = (task: DirectoryTask) => {
+    if (!directoryTasksRef.current.has(task.group)) {
+      directoryOrderRef.current.push(task.group);
+      directoryOrderDirtyRef.current = true;
+    }
     directoryTasksRef.current.set(task.group, task);
-    publishDirectories();
+    publishDirectoriesSoon();
   };
 
   const updateDirectory = (
@@ -569,7 +899,7 @@ export default function FilesPage({
     const current = directoryTasksRef.current.get(group);
     if (!current) return;
     directoryTasksRef.current.set(group, { ...current, ...updater(current) });
-    publishDirectories();
+    publishDirectoriesSoon();
   };
 
   const finishUpload = (tid: number) => {
@@ -1020,9 +1350,21 @@ export default function FilesPage({
     downloadTasksRef.current = new Map();
     downloadMeters.current = new Map();
     downloadStartingRef.current = false;
+    downloadOrderRef.current = [];
+    downloadOrderDirtyRef.current = false;
+    if (downloadPublishTimer.current !== null) {
+      window.clearTimeout(downloadPublishTimer.current);
+      downloadPublishTimer.current = null;
+    }
     setDownloadTasksState([]);
     directoryTasksRef.current = new Map();
     directoryNotified.current = new Set();
+    directoryOrderRef.current = [];
+    directoryOrderDirtyRef.current = false;
+    if (directoryPublishTimer.current !== null) {
+      window.clearTimeout(directoryPublishTimer.current);
+      directoryPublishTimer.current = null;
+    }
     setDirectoryTasksState([]);
     setDownloadStarting(false);
 
@@ -1501,7 +1843,10 @@ export default function FilesPage({
     );
     if (busy) return;
     directoryTasksRef.current.delete(directory.group);
-    publishDirectories();
+    directoryOrderRef.current = directoryOrderRef.current.filter(
+      (group) => group !== directory.group,
+    );
+    publishDirectoriesNow();
   };
 
   const copyPath = async (path: string) => {
@@ -1515,6 +1860,50 @@ export default function FilesPage({
       notify(`复制失败：${errorLine(error)}`, "error");
     }
   };
+
+  /* ---------------------------------------------------- 稳定的行回调 */
+
+  // 行组件是 memo 的：这里用 ref 转发到最新实现，回调身份保持不变，
+  // 父页面因进度 / 拖拽重渲染时不会把整张表重新 diff 一遍。
+  const fileActionsRef = useRef({
+    openRemote: (_path: string) => {},
+    startDownload: async (_entry: RemoteEntry) => {},
+    startDirectoryDownload: async (_entry: RemoteEntry) => {},
+  });
+  fileActionsRef.current = {
+    openRemote,
+    startDownload,
+    startDirectoryDownload,
+  };
+  const handleOpenPath = useCallback((path: string) => {
+    fileActionsRef.current.openRemote(path);
+  }, []);
+  const handleDownloadEntry = useCallback((entry: RemoteEntry) => {
+    void fileActionsRef.current.startDownload(entry);
+  }, []);
+  const handleDownloadDirectory = useCallback((entry: RemoteEntry) => {
+    void fileActionsRef.current.startDirectoryDownload(entry);
+  }, []);
+
+  const transferActionsRef = useRef({
+    cancelDownload: async (_task: DownloadTask) => {},
+    closeDownloadCard: (_task: DownloadTask) => {},
+    copyPath: async (_path: string) => {},
+  });
+  transferActionsRef.current = {
+    cancelDownload,
+    closeDownloadCard,
+    copyPath,
+  };
+  const handleCancelDownload = useCallback((task: DownloadTask) => {
+    void transferActionsRef.current.cancelDownload(task);
+  }, []);
+  const handleCloseDownload = useCallback((task: DownloadTask) => {
+    transferActionsRef.current.closeDownloadCard(task);
+  }, []);
+  const handleCopyPath = useCallback((path: string) => {
+    void transferActionsRef.current.copyPath(path);
+  }, []);
 
   /* ------------------------------------------------------------ 派生数据 */
 
@@ -1642,44 +2031,7 @@ export default function FilesPage({
               <span role="columnheader">状态</span>
             </div>
             {history.map((record) => (
-              <div
-                className={`files-history-row ${record.ok ? "" : "is-failed"}`}
-                role="row"
-                key={record.id}
-              >
-                <span role="cell">
-                  <span
-                    className={`badge ${
-                      record.direction === "upload" ? "badge-blue" : "badge-muted"
-                    }`}
-                  >
-                    {record.direction === "upload" ? (
-                      <ArrowUpRight size={12} strokeWidth={1.75} aria-hidden="true" />
-                    ) : (
-                      <ArrowDownLeft size={12} strokeWidth={1.75} aria-hidden="true" />
-                    )}
-                    {record.direction === "upload" ? "上传" : "下载"}
-                  </span>
-                </span>
-                <span className="files-history-name" role="cell" title={record.name}>
-                  <span>{record.name}</span>
-                  {!record.ok && record.message && <small>{record.message}</small>}
-                </span>
-                <span className="files-cell-muted mono" role="cell">
-                  {formatBytes(record.size)}
-                </span>
-                <span className="files-history-location mono" role="cell" title={record.location}>
-                  {record.location || "—"}
-                </span>
-                <span className="files-cell-muted mono" role="cell">
-                  {formatClock(record.time)}
-                </span>
-                <span className="files-cell-status" role="cell">
-                  <span className={`badge ${record.ok ? "" : "badge-red"}`}>
-                    {record.ok ? "完成" : "失败"}
-                  </span>
-                </span>
-              </div>
+              <HistoryRow key={record.id} record={record} />
             ))}
           </div>
         </div>
@@ -1896,83 +2248,14 @@ export default function FilesPage({
                   </span>
                 </div>
                 {entries.map((entry) => (
-                  <div
-                    className={`files-tr ${entry.dir ? "is-dir" : ""}`}
-                    role="row"
+                  <FileEntryRow
                     key={entry.path}
-                  >
-                    <span className="files-name" role="cell">
-                      {entry.dir ? (
-                        <Folder size={15} strokeWidth={1.75} aria-hidden="true" />
-                      ) : (
-                        <FileText size={15} strokeWidth={1.75} aria-hidden="true" />
-                      )}
-                      {entry.dir ? (
-                        <button
-                          type="button"
-                          className="files-entry-button"
-                          onClick={() => openRemote(entry.path)}
-                          title={`打开 ${entry.name}`}
-                          aria-label={`打开文件夹 ${entry.name}`}
-                        >
-                          <span className="files-name-text">{entry.name}</span>
-                          <ChevronRight
-                            size={13}
-                            strokeWidth={1.75}
-                            aria-hidden="true"
-                          />
-                        </button>
-                      ) : (
-                        <span className="files-name-text" title={entry.name}>
-                          {entry.name}
-                        </span>
-                      )}
-                    </span>
-                    <span className="files-cell-muted mono" role="cell">
-                      {entry.dir ? "—" : formatBytes(entry.size)}
-                    </span>
-                    <span
-                      className="files-cell-muted files-col-modified mono"
-                      role="cell"
-                    >
-                      {formatModified(entry.modified)}
-                    </span>
-                    <span className="files-row-actions" role="cell">
-                      {entry.dir ? (
-                        <>
-                          <button
-                            type="button"
-                            className="files-row-action"
-                            onClick={() => void startDirectoryDownload(entry)}
-                            disabled={downloadStarting}
-                            title={downloadStarting ? "正在展开文件夹" : "下载整个文件夹"}
-                            aria-label={`下载整个文件夹 ${entry.name}`}
-                          >
-                            <FolderDown size={14} strokeWidth={1.75} />
-                          </button>
-                          <button
-                            type="button"
-                            className="files-row-action"
-                            onClick={() => openRemote(entry.path)}
-                            title="打开文件夹"
-                            aria-label={`打开文件夹 ${entry.name}`}
-                          >
-                            <ChevronRight size={14} strokeWidth={1.75} />
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          className="files-row-action"
-                          onClick={() => void startDownload(entry)}
-                          title="下载到本机"
-                          aria-label={`下载 ${entry.name}`}
-                        >
-                          <ArrowDownToLine size={14} strokeWidth={1.75} />
-                        </button>
-                      )}
-                    </span>
-                  </div>
+                    entry={entry}
+                    downloadStarting={downloadStarting}
+                    onOpen={handleOpenPath}
+                    onDownload={handleDownloadEntry}
+                    onDownloadDirectory={handleDownloadDirectory}
+                  />
                 ))}
               </div>
             </div>
@@ -2238,102 +2521,15 @@ export default function FilesPage({
             );
           })}
 
-          {downloadTasks.map((task) => {
-            const active = isDownloadActive(task.status);
-            const percent = progressPercent(
-              task.done,
-              task.total,
-              task.status === "done" || task.status === "verifying",
-            );
-            const tone = DOWNLOAD_STATUS_TONE[task.status];
-            return (
-              <div
-                className={`files-transfer-card ${active ? "is-active" : ""}`}
-                aria-live="polite"
-                key={`dl-${task.tid}`}
-              >
-                <div className="files-transfer-head">
-                  <span className="files-task-dir is-down" aria-hidden="true">
-                    <ArrowDownLeft size={15} strokeWidth={1.75} />
-                  </span>
-                  <div className="files-transfer-copy">
-                    <strong title={task.name}>{basename(task.name)}</strong>
-                    <small>
-                      <span className={`badge badge-${tone === "blue" ? "blue" : tone === "red" ? "red" : tone === "amber" ? "amber" : "muted"}`}>
-                        {DOWNLOAD_STATUS_LABEL[task.status]}
-                      </span>
-                      {task.status === "queued" && " · 等待空闲下载位"}
-                      {task.resume > 0 && task.status !== "done" && (
-                        <> · 已从断点继续（{formatBytes(task.resume)}）</>
-                      )}
-                      {task.status === "cancelled" &&
-                        task.done > 0 &&
-                        " · 分片已保留，再次下载可续传"}
-                      {" · 保存到 "}
-                      <span
-                        className="files-inline-path mono"
-                        title={task.path || DOWNLOAD_DIR_LABEL}
-                      >
-                        {task.path || DOWNLOAD_DIR_LABEL}
-                      </span>
-                    </small>
-                  </div>
-                  {active ? (
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => void cancelDownload(task)}
-                      aria-label={`取消下载 ${basename(task.name)}`}
-                    >
-                      <X size={14} strokeWidth={1.75} />
-                      取消
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="files-row-action"
-                      onClick={() => closeDownloadCard(task)}
-                      title="关闭"
-                      aria-label="关闭下载任务卡片"
-                    >
-                      <X size={14} strokeWidth={1.75} />
-                    </button>
-                  )}
-                </div>
-
-                <div className="files-transfer-progress">
-                  <Progress value={percent} tone={tone} />
-                  <span className="files-task-pct mono">{percent}%</span>
-                </div>
-
-                <div className="files-transfer-meta">
-                  <span className="mono">
-                    {formatBytes(task.done)} / {formatBytes(task.total)}
-                  </span>
-                  <span className="mono">
-                    {speedLabel(task.speed, task.status === "downloading")}
-                  </span>
-                  {task.path && (
-                    <button
-                      type="button"
-                      className="files-copy-button"
-                      onClick={() => void copyPath(task.path)}
-                      aria-label="复制下载保存路径"
-                    >
-                      <Copy size={12} strokeWidth={1.75} />
-                      复制路径
-                    </button>
-                  )}
-                </div>
-
-                {task.status === "error" && (
-                  <div className="notice notice-error">
-                    {task.message ?? "下载失败"}
-                  </div>
-                )}
-              </div>
-            );
-          })}
+          {downloadTasks.map((task) => (
+            <DownloadTaskCard
+              key={`dl-${task.tid}`}
+              task={task}
+              onCancel={handleCancelDownload}
+              onClose={handleCloseDownload}
+              onCopyPath={handleCopyPath}
+            />
+          ))}
 
           <div className="files-save-hint">
             <Folder size={14} strokeWidth={1.75} aria-hidden="true" />

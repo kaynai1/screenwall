@@ -280,6 +280,12 @@
   font-size: 13px;
 }
 
+/* 屏外行跳过布局与绘制：目录里几千项时不再一次性布局整张表。 */
+.files-tr:not(.is-head) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+}
+
 .files-tr:not(.is-head):hover {
   background: var(--surface-2);
 }
@@ -518,6 +524,9 @@
   border: 0;
   border-radius: var(--r-lg);
   background: var(--fill-2);
+  /* 队列里可能有几千张卡片，屏外的跳过绘制。 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
 }
 
 /* 边框已去掉，选中态改用外环表达。 */
@@ -726,6 +735,12 @@
   border-top: 0;
   color: var(--text-3);
   font-size: 13px;
+}
+
+/* 记录最多 200 条，屏外同样跳过布局绘制。 */
+.files-history-row:not(.is-head) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
 }
 
 .files-history-row:not(.is-head):hover {

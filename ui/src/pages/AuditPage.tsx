@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -47,6 +47,7 @@ export default function AuditPage({
   account,
   devices,
   notify,
+  active,
 }: AuditPageProps) {
   const [page, setPage] = useState<AuditPageData>({ audits: [], total: 0 });
   const [loading, setLoading] = useState(true);
@@ -89,10 +90,20 @@ export default function AuditPage({
 
   const hasLive = page.audits.some((row) => row.endedAt === null);
   useEffect(() => {
-    if (!hasLive) return;
+    // 页面被保活时 display:none，但 interval 照跑；只有活跃时才需要刷新时长。
+    if (!active || !hasLive) return;
+    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [hasLive]);
+  }, [active, hasLive]);
+
+  // 保活页切回来时刷新一次数据（首次挂载交给上面的 load effect，避免重复请求）。
+  const activeRef = useRef(active);
+  useEffect(() => {
+    const cameBack = active && !activeRef.current;
+    activeRef.current = active;
+    if (cameBack) void load();
+  }, [active, load]);
 
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();

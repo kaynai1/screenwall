@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use axum::body::Bytes;
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::{mpsc, RwLock};
@@ -18,17 +19,45 @@ use crate::update::UpdateState;
 #[derive(Debug, Clone)]
 pub enum WsOut {
     Text(String),
-    Binary(Vec<u8>),
+    Binary(Bytes),
     Ping(Vec<u8>),
     Pong(Vec<u8>),
     Close,
+}
+
+impl WsOut {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Text(_) => "text",
+            Self::Binary(_) => "binary",
+            Self::Ping(_) => "ping",
+            Self::Pong(_) => "pong",
+            Self::Close => "close",
+        }
+    }
+}
+
+/// 每条连接待发消息的上限。文件块等大消息不展开进无界队列；队列满时丢弃
+/// 当前消息而不是把内存撑爆（发送方本来就有窗口/确认协议）。
+pub(crate) const WS_QUEUE_CAPACITY: usize = 256;
+
+/// 往连接队列里塞一条消息；满了就丢弃并记日志，绝不让单条慢连接拖垮内存。
+pub(crate) fn try_send_out(tx: &mpsc::Sender<WsOut>, out: WsOut) -> bool {
+    match tx.try_send(out) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(out)) => {
+            tracing::warn!(kind = out.label(), "WebSocket 发送队列已满，丢弃消息");
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct DeviceConn {
     pub user_id: i64,
     pub device_id: String,
-    pub tx: mpsc::UnboundedSender<WsOut>,
+    pub tx: mpsc::Sender<WsOut>,
     /// 被控端支持网页端 WebRTC P2P（连接时带 `webrtc=1`）。
     pub webrtc: bool,
 }
@@ -50,6 +79,8 @@ pub struct DeviceConn {
 /// 老客户端不回确认，那就退回改动前的行为（不拦）。
 pub struct MediaSlot {
     inner: Mutex<MediaQueue>,
+    /// 有新帧或确认到达时唤醒写线程，不再每 5ms 空转轮询。
+    wake: tokio::sync::Notify,
 }
 
 /// H.264 最多排几帧：再多说明主控端已经跟不上，直接丢到下一个关键帧。
@@ -71,7 +102,7 @@ const WINDOW_FAST_DELAY: f64 = 0.25;
 const WINDOW_GROW_ACKS: u32 = 5;
 
 struct StoredFrame {
-    data: Vec<u8>,
+    data: Bytes,
     seq: u32,
 }
 
@@ -137,6 +168,7 @@ impl Default for MediaSlot {
     fn default() -> Self {
         Self {
             inner: Mutex::new(MediaQueue::default()),
+            wake: tokio::sync::Notify::new(),
         }
     }
 }
@@ -150,34 +182,49 @@ impl MediaSlot {
     }
 
     /// 投放一帧 JPEG。返回是否挤掉了上一帧（计入丢弃指标）。
-    pub fn put_jpeg(&self, data: Vec<u8>, stream: u16, seq: u32) -> bool {
-        let mut queue = self.lock();
-        queue.switch_stream(stream);
-        queue.jpeg.replace(StoredFrame { data, seq }).is_some()
+    pub fn put_jpeg(&self, data: Bytes, stream: u16, seq: u32) -> bool {
+        let dropped = {
+            let mut queue = self.lock();
+            queue.switch_stream(stream);
+            queue.jpeg.replace(StoredFrame { data, seq }).is_some()
+        };
+        self.wake.notify_one();
+        dropped
     }
 
     /// 投放一帧 H.264。返回是否丢了帧（需要主控端等关键帧）。
-    pub fn put_h264(&self, data: Vec<u8>, stream: u16, seq: u32, keyframe: bool) -> bool {
-        let mut queue = self.lock();
-        queue.switch_stream(stream);
-        let frame = StoredFrame { data, seq };
-        let mut dropped = false;
-        if queue.wait_keyframe {
-            if !keyframe {
-                return true;
+    pub fn put_h264(&self, data: Bytes, stream: u16, seq: u32, keyframe: bool) -> bool {
+        let (dropped, queued) = {
+            let mut queue = self.lock();
+            queue.switch_stream(stream);
+            let frame = StoredFrame { data, seq };
+            let mut dropped = false;
+            if queue.wait_keyframe {
+                if !keyframe {
+                    return true;
+                }
+                queue.wait_keyframe = false;
+                queue.h264.clear();
+            } else if queue.h264.len() >= H264_MAX_QUEUED {
+                queue.h264.clear();
+                dropped = true;
+                if !keyframe {
+                    queue.wait_keyframe = true;
+                    return true;
+                }
             }
-            queue.wait_keyframe = false;
-            queue.h264.clear();
-        } else if queue.h264.len() >= H264_MAX_QUEUED {
-            queue.h264.clear();
-            dropped = true;
-            if !keyframe {
-                queue.wait_keyframe = true;
-                return true;
-            }
+            queue.h264.push_back(frame);
+            (dropped, true)
+        };
+        if queued {
+            self.wake.notify_one();
         }
-        queue.h264.push_back(frame);
         dropped
+    }
+
+    /// 等新帧或确认；写线程用它代替固定 5ms 轮询。
+    pub async fn wait(&self) {
+        self.wake.notified().await;
     }
 
     /// 现在能不能发下一帧。
@@ -237,10 +284,12 @@ impl MediaSlot {
         } else {
             queue.grow = 0;
         }
+        // 确认可能让窗口重新打开；notify 不阻塞，持锁调用没关系。
+        self.wake.notify_one();
     }
 
     /// 取下一帧：JPEG 优先，其次 H.264 队首；取出即记为一帧在途。
-    pub fn take(&self) -> Option<Vec<u8>> {
+    pub fn take(&self) -> Option<Bytes> {
         let mut queue = self.lock();
         let frame = queue.jpeg.take().or_else(|| queue.h264.pop_front())?;
         // 不回确认的客户端（桌面端 / 旧网页端）不需要记账，否则「在途」列表
@@ -276,7 +325,7 @@ pub struct ViewerConn {
     pub device_id: String,
     /// 连接码令牌只允许看见/打开这一台设备。
     pub restricted: Option<String>,
-    pub tx: mpsc::UnboundedSender<WsOut>,
+    pub tx: mpsc::Sender<WsOut>,
     /// 待发的画面帧（慢链路时只保留最新的）。
     pub media: Arc<MediaSlot>,
 }
@@ -296,7 +345,7 @@ pub struct Session {
     /// 主控端设备 ID，写入审计的「主控设备」。
     pub controller_device_id: String,
     pub viewer_id: u64,
-    pub viewer_tx: mpsc::UnboundedSender<WsOut>,
+    pub viewer_tx: mpsc::Sender<WsOut>,
     /// 主控端的画面队列（慢链路只留最新帧）。
     pub media: Arc<MediaSlot>,
     pub request: u32,
@@ -305,6 +354,22 @@ pub struct Session {
     /// 会话真正建立（设备回 open.ok）时写入审计并更新时间。
     pub started_at: i64,
     pub audit_id: Option<i64>,
+    /// 正在写审计开始记录（数据库调用在会话锁外进行，避免卡住画面转发）。
+    pub audit_starting: bool,
+    pub stats: Arc<SessionStats>,
+}
+
+/// 转发单条隧道消息所需的最小会话信息。
+///
+/// 视频帧（最高 60 fps）与每一条输入事件都要经过 `handle_device_binary` /
+/// `handle_view_binary`；这两个热路径只提取必要字段，不再整份克隆
+/// [`Session`]（其中含 4 个 `String`）。
+pub struct SessionRoute {
+    pub user_id: i64,
+    pub device_key: String,
+    pub viewer_id: u64,
+    pub viewer_tx: mpsc::Sender<WsOut>,
+    pub media: Arc<MediaSlot>,
     pub stats: Arc<SessionStats>,
 }
 
@@ -318,7 +383,7 @@ pub struct SessionInit {
     pub device_id: String,
     pub controller_device_id: String,
     pub viewer_id: u64,
-    pub viewer_tx: mpsc::UnboundedSender<WsOut>,
+    pub viewer_tx: mpsc::Sender<WsOut>,
     pub media: Arc<MediaSlot>,
     pub request: u32,
     pub mode: String,
@@ -338,6 +403,7 @@ impl Session {
             mode: init.mode,
             started_at: now_ms(),
             audit_id: None,
+            audit_starting: false,
             stats: Arc::new(SessionStats::default()),
         }
     }
@@ -545,6 +611,19 @@ impl AppState {
         }
     }
 
+    /// 取出转发一帧所需的会话路由信息（不克隆整份会话）。
+    pub async fn session_route(&self, session_id: u32) -> Option<SessionRoute> {
+        let sessions = self.sessions.read().await;
+        sessions.get(&session_id).map(|session| SessionRoute {
+            user_id: session.user_id,
+            device_key: session.device_key.clone(),
+            viewer_id: session.viewer_id,
+            viewer_tx: session.viewer_tx.clone(),
+            media: session.media.clone(),
+            stats: session.stats.clone(),
+        })
+    }
+
     /// 登记一条新会话，并更新会话累计数与并发峰值。
     pub async fn insert_session(&self, session_id: u32, session: Session) {
         let active = {
@@ -615,8 +694,10 @@ impl AppState {
     }
 
     pub async fn broadcast_devices(&self, user_id: i64) {
-        let text = self.devices_message(user_id).await;
-        let targets: Vec<(Option<String>, mpsc::UnboundedSender<WsOut>)> = {
+        // 设备列表只查一次：之前每个受限 viewer 都会再查一遍库（N+1）。
+        let devices = self.device_views(user_id).await;
+        let text = json!({ "t": "devices", "devices": &devices }).to_string();
+        let targets: Vec<(Option<String>, mpsc::Sender<WsOut>)> = {
             let viewers = self.viewers.read().await;
             viewers
                 .values()
@@ -626,23 +707,31 @@ impl AppState {
         };
         for (restricted, tx) in targets {
             let payload = match restricted {
-                Some(device_id) => self.quick_devices_message(user_id, &device_id).await,
+                Some(device_id) => {
+                    let only: Vec<_> = devices
+                        .iter()
+                        .filter(|device| device.id == device_id)
+                        .cloned()
+                        .collect();
+                    json!({ "t": "devices", "devices": only }).to_string()
+                }
                 None => text.clone(),
             };
-            let _ = tx.send(WsOut::Text(payload));
+            // 广播不阻塞：慢连接丢了这一条，下次设备变化还会再发。
+            try_send_out(&tx, WsOut::Text(payload));
         }
     }
 
     pub async fn send_to_device(&self, device_key: &str, out: WsOut) -> bool {
         let devices = self.devices.read().await;
         match devices.get(device_key) {
-            Some(conn) => conn.tx.send(out).is_ok(),
+            Some(conn) => try_send_out(&conn.tx, out),
             None => false,
         }
     }
 
     pub async fn send_to_viewer(&self, session: &Session, out: WsOut) {
-        let _ = session.viewer_tx.send(out);
+        try_send_out(&session.viewer_tx, out);
     }
 
     /// 设备断线：只在断开的仍是当前连接时，移除在线记录、结束会话并通知主控端。
@@ -652,7 +741,7 @@ impl AppState {
         &self,
         user_id: i64,
         device_id: &str,
-        conn_tx: &mpsc::UnboundedSender<WsOut>,
+        conn_tx: &mpsc::Sender<WsOut>,
     ) {
         let key = Self::device_key(user_id, device_id);
         let removed = {
@@ -691,7 +780,7 @@ impl AppState {
             self.finish_session_audit(&session);
             let text =
                 json!({ "t": "closed", "session": id, "code": code, "msg": msg }).to_string();
-            let _ = session.viewer_tx.send(WsOut::Text(text));
+            try_send_out(&session.viewer_tx, WsOut::Text(text));
         }
     }
 
@@ -838,33 +927,53 @@ impl AppState {
 
     /// 会话真正建立（设备回 `open.ok`）时写入审计开始记录。
     ///
-    /// 在会话写锁内做「检查 + 插入 + 标记」，重复的 `open.ok` 不会产生多余记录。
+    /// 锁内只做「检查 + 标记」，数据库插入放到锁外：审计写库的 fsync 如果占着
+    /// 全局会话写锁，会把所有会话的画面转发一起卡住。重复的 `open.ok` 由
+    /// `audit_starting` 标记挡住，不会产生多余记录。
     pub async fn start_session_audit(&self, session_id: u32, device_key: &str) {
+        let (user_id, controller, device, started_at) = {
+            let mut sessions = self.sessions.write().await;
+            let Some(session) = sessions.get_mut(&session_id) else {
+                return;
+            };
+            if session.device_key != device_key
+                || session.audit_id.is_some()
+                || session.audit_starting
+            {
+                return;
+            }
+            // 屏幕墙缩略图会话是只读预览，不写审计，避免刷屏。
+            if session.mode == "wall" {
+                session.started_at = now_ms();
+                return;
+            }
+            session.audit_starting = true;
+            let started_at = now_ms();
+            session.started_at = started_at;
+            (
+                session.user_id,
+                session.controller_device_id.clone(),
+                session.device_id.clone(),
+                started_at,
+            )
+        };
+
+        let result = self
+            .db
+            .create_audit(user_id, session_id, &controller, &device, started_at);
         let mut sessions = self.sessions.write().await;
         let Some(session) = sessions.get_mut(&session_id) else {
+            // 写库期间会话已经结束：补一条结束记录，别留下永远「进行中」的审计。
+            if let Ok(audit_id) = result {
+                let _ = self
+                    .db
+                    .finish_audit(audit_id, now_ms(), 0, 0, 0);
+            }
             return;
         };
-        if session.device_key != device_key || session.audit_id.is_some() {
-            return;
-        }
-        // 屏幕墙缩略图会话是只读预览，不写审计，避免刷屏。
-        if session.mode == "wall" {
-            session.started_at = now_ms();
-            return;
-        }
-
-        let started_at = now_ms();
-        match self.db.create_audit(
-            session.user_id,
-            session_id,
-            &session.controller_device_id,
-            &session.device_id,
-            started_at,
-        ) {
-            Ok(audit_id) => {
-                session.audit_id = Some(audit_id);
-                session.started_at = started_at;
-            }
+        session.audit_starting = false;
+        match result {
+            Ok(audit_id) => session.audit_id = Some(audit_id),
             Err(error) => {
                 tracing::error!("写入审计开始记录失败: {error:#}");
                 self.metrics.add_error();
@@ -894,7 +1003,7 @@ impl AppState {
 
     /// 关闭以某个设备身份作为主控端的长连接（用于令牌吊销）。
     pub async fn close_viewers_for_device(&self, user_id: i64, device_id: &str) {
-        let targets: Vec<mpsc::UnboundedSender<WsOut>> = {
+        let targets: Vec<mpsc::Sender<WsOut>> = {
             let viewers = self.viewers.read().await;
             viewers
                 .values()
@@ -903,7 +1012,7 @@ impl AppState {
                 .collect()
         };
         for tx in targets {
-            let _ = tx.send(WsOut::Close);
+            try_send_out(&tx, WsOut::Close);
         }
     }
 }

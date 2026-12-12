@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useMemo,
   useRef,
@@ -39,7 +40,6 @@ import {
   UploadCloud,
   X,
 } from "lucide-react";
-import { sha256 } from "js-sha256";
 import DesktopPreview from "../components/DesktopPreview";
 import { EmptyState, Modal, Progress, Segmented } from "../components/ui";
 import {
@@ -58,9 +58,7 @@ import {
   stopControl,
   stopWallPreview,
   subscribeFileTransfer,
-  subscribeWallFrame,
   subscribeWallMetrics,
-  subscribeWallState,
   uploadChunk,
   wakeOnLan,
   wakeViaDevice,
@@ -71,6 +69,12 @@ import {
 import type { DirectState } from "../types";
 import { formatConnectCode } from "../connect";
 import { errorLine } from "../errors";
+import {
+  retainWallFrames,
+  subscribeWallPreviewHint,
+  useWallFrame,
+} from "../liveFrames";
+import { hashLocalFile } from "../shaWorker";
 import { formatBytes, formatLastSeen, statusLabel } from "../mock";
 import type { DeviceView, WallPageProps } from "../types";
 import "./WallPage.css";
@@ -81,8 +85,6 @@ type Tone = "ok" | "warn" | "danger";
 
 /** 每个上传数据块的原始字节数（后端要求不超过 256 KiB）。 */
 const CHUNK_BYTES = 256 * 1024;
-/** 浏览器侧计算 SHA256 的切片大小。 */
-const HASH_SLICE_BYTES = 4 * 1024 * 1024;
 /** 从屏幕墙发起会话时用的令牌基数，和文件页 / 控制页的计数器错开。 */
 let wallTokenSeq = 900_000;
 
@@ -181,18 +183,6 @@ function dropBlockReason(device: DeviceView): string | null {
 function droppedRelativePath(file: File): string {
   const withPath = file as File & { webkitRelativePath?: string };
   return withPath.webkitRelativePath || file.name;
-}
-
-/** 浏览器侧流式算 SHA256：WebView 拿不到本地绝对路径，只能读 File 内容。 */
-async function hashLocalFile(file: File): Promise<string> {
-  const hasher = sha256.create();
-  for (let offset = 0; offset < file.size; offset += HASH_SLICE_BYTES) {
-    const buffer = await file
-      .slice(offset, offset + HASH_SLICE_BYTES)
-      .arrayBuffer();
-    hasher.update(new Uint8Array(buffer));
-  }
-  return hasher.hex();
 }
 
 /** 读取一个文件切片并转成 base64（不带 data URL 前缀）。 */
@@ -506,6 +496,47 @@ function SkeletonList() {
   );
 }
 
+/**
+ * 设备卡片预览：只订阅自己 deviceId 的帧，帧更新只触发这一个组件重渲染，
+ * 不再让整面墙跟着换状态。
+ */
+const LivePreview = memo(
+  function LivePreview({
+    device,
+    live,
+    self,
+    enabled,
+    hint,
+  }: {
+    device: DeviceView;
+    live: boolean;
+    self: boolean;
+    enabled: boolean;
+    hint?: string;
+  }) {
+    const frame = useWallFrame(device.id, enabled && device.online && !self);
+    return (
+      <DesktopPreview
+        device={device}
+        live={live}
+        showName={false}
+        frame={frame ?? undefined}
+        self={self}
+        hint={hint}
+      />
+    );
+  },
+  (prev, next) =>
+    prev.device.id === next.device.id &&
+    prev.device.name === next.device.name &&
+    prev.device.os === next.device.os &&
+    prev.device.online === next.device.online &&
+    prev.live === next.live &&
+    prev.self === next.self &&
+    prev.enabled === next.enabled &&
+    prev.hint === next.hint,
+);
+
 export default function WallPage(props: WallPageProps) {
   const {
     account,
@@ -526,7 +557,8 @@ export default function WallPage(props: WallPageProps) {
   const [view, setView] = useState<WallView>("grid");
   const [addOpen, setAddOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [frames, setFrames] = useState<Record<string, string>>({});
+  // 最小化到托盘时 document.hidden 为 true，缩略图要一起停掉。
+  const [pageHidden, setPageHidden] = useState(() => document.hidden);
   const [previewHints, setPreviewHints] = useState<Record<string, string>>({});
   // 被控端 status 推来的真实整机指标（CPU / 内存百分比）。
   const [metrics, setMetrics] = useState<
@@ -570,6 +602,14 @@ export default function WallPage(props: WallPageProps) {
   const [wakeBusy, setWakeBusy] = useState(false);
   // 本机局域网地址：用 IP 前缀判断对方是否和本机同网段。
   const [localAddresses, setLocalAddresses] = useState<string[]>([]);
+
+  // 窗口最小化到托盘时 WebView 仍然活着，但没必要继续收缩略图。
+  useEffect(() => {
+    const onVisibility = () => setPageHidden(document.hidden);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () =>
+      document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
 
   // 点空白、按 Esc、滚动或改窗口大小都关掉菜单。
   useEffect(() => {
@@ -1275,33 +1315,24 @@ export default function WallPage(props: WallPageProps) {
     [devices, account.deviceId],
   );
 
-  // 在线设备各开一条只读缩略图会话（1 FPS / 320px 宽）。
-  // 页面被切走（保活在 DOM 里但不可见）时全部停订阅：缩略图再小也是每秒
-  // 每台一条帧事件，和前台点击抢同一个 WebView 主线程，切回来再重开。
-  useEffect(() => {
-    if (!isTauri) return;
-    const ids =
-      active && onlinePreviewKey ? onlinePreviewKey.split(",") : [];
-    void setWallPreview(ids).catch(() => {});
-  }, [onlinePreviewKey, active]);
+  // 缩略图只在「当前页 + 窗口可见」时开启：页面被切走（保活在 DOM 里但
+  // 不可见）或最小化到托盘时全部停掉，缩略图再小也是每台每秒一条帧事件，
+  // 和前台点击抢同一个 WebView 主线程；恢复可见后再统一重开。
+  const previewEnabled = active && !pageHidden;
 
   useEffect(() => {
     if (!isTauri) return;
-    const offFrame = subscribeWallFrame((frame) => {
-      setFrames((prev) =>
-        prev[frame.deviceId] === frame.dataUrl
-          ? prev
-          : { ...prev, [frame.deviceId]: frame.dataUrl },
-      );
-    });
-    const offState = subscribeWallState((event) => {
+    const ids =
+      previewEnabled && onlinePreviewKey ? onlinePreviewKey.split(",") : [];
+    void setWallPreview(ids).catch(() => {});
+  }, [onlinePreviewKey, previewEnabled]);
+
+  // 预览状态（live / error / closed）统一由 liveFrames 的模块级监听分发，
+  // 这里只维护卡片上的不可用提示；帧本身由每张卡片各自订阅。
+  useEffect(() => {
+    if (!isTauri) return;
+    const offState = subscribeWallPreviewHint((event) => {
       if (event.state === "error" || event.state === "closed") {
-        setFrames((prev) => {
-          if (!(event.deviceId in prev)) return prev;
-          const next = { ...prev };
-          delete next[event.deviceId];
-          return next;
-        });
         setPreviewHints((prev) => ({
           ...prev,
           [event.deviceId]: event.message ?? "缩略图不可用",
@@ -1316,11 +1347,16 @@ export default function WallPage(props: WallPageProps) {
       }
     });
     return () => {
-      offFrame();
       offState();
       void stopWallPreview().catch(() => {});
     };
   }, []);
+
+  // 设备被移除 / 离线后不再需要它的旧帧，立刻清缓存并让卡片回到占位。
+  useEffect(() => {
+    if (!isTauri) return;
+    retainWallFrames(onlinePreviewKey ? onlinePreviewKey.split(",") : []);
+  }, [onlinePreviewKey]);
 
   // 指标和帧分开订阅：帧是 1 FPS，指标是 5 秒一次，别让两边互相触发重渲染。
   useEffect(() => {
@@ -1796,11 +1832,10 @@ export default function WallPage(props: WallPageProps) {
         onDrop={(event) => handleCardDrop(device, event)}
       >
         <div className="wall-card-preview">
-          <DesktopPreview
+          <LivePreview
             device={device}
             live={device.online && !isLocal}
-            showName={false}
-            frame={frames[device.id]}
+            enabled={previewEnabled}
             self={isLocal}
             hint={
               previewHints[device.id] ??

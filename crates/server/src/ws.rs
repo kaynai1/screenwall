@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -18,7 +19,10 @@ use tokio::sync::mpsc;
 
 use crate::api::authorize_token;
 use crate::auth::{now_ms, valid_device_id};
-use crate::state::{AppState, DeviceConn, MediaSlot, Session, SessionInit, ViewerConn, WsOut};
+use crate::state::{
+    try_send_out, AppState, DeviceConn, MediaSlot, Session, SessionInit, ViewerConn, WsOut,
+    WS_QUEUE_CAPACITY,
+};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const PING_INTERVAL: Duration = Duration::from_secs(15);
@@ -112,9 +116,16 @@ pub async fn device_ws(
 
     state.metrics.handshake_ok();
     let webrtc = params.webrtc.as_deref() == Some("1");
-    ws.on_upgrade(move |socket| {
+    with_ws_limits(ws, state.config.max_frame_bytes).on_upgrade(move |socket| {
         handle_device(socket, state, auth.user_id, params.device_id, name, webrtc)
     })
+}
+
+/// WebSocket 单消息上限只比单帧配置多一点隧道头余量：超限消息在读取时
+/// 就被底层拒绝，不会先整条读进内存再检查。
+fn with_ws_limits(ws: WebSocketUpgrade, max_frame: usize) -> WebSocketUpgrade {
+    let limit = max_frame.saturating_add(64 * 1024);
+    ws.max_message_size(limit).max_frame_size(limit)
 }
 
 /// `/ws/view` 的查询参数：网页端无法给 WebSocket 设请求头，令牌只能放这里。
@@ -150,7 +161,7 @@ pub async fn view_ws(
     }
     state.metrics.handshake_ok();
     let restricted = auth.quick.then(|| auth.target_device_id.clone());
-    ws.on_upgrade(move |socket| {
+    with_ws_limits(ws, state.config.max_frame_bytes).on_upgrade(move |socket| {
         handle_view(socket, state, auth.user_id, auth.device_id, restricted)
     })
 }
@@ -164,7 +175,7 @@ async fn handle_device(
     webrtc: bool,
 ) {
     let key = AppState::device_key(user_id, &device_id);
-    let (tx, rx) = mpsc::unbounded_channel::<WsOut>();
+    let (tx, rx) = mpsc::channel::<WsOut>(WS_QUEUE_CAPACITY);
     let conn = DeviceConn {
         user_id,
         device_id: device_id.clone(),
@@ -174,7 +185,7 @@ async fn handle_device(
 
     // 同一设备重连时，旧连接让位。
     if let Some(old) = state.devices.write().await.insert(key.clone(), conn) {
-        let _ = old.tx.send(WsOut::Close);
+        try_send_out(&old.tx, WsOut::Close);
         state
             .close_sessions_for_device(&key, 4201, "device reconnected")
             .await;
@@ -183,9 +194,11 @@ async fn handle_device(
     tracing::info!("设备上线: {name} ({device_id})");
     state.broadcast_devices(user_id).await;
 
-    let _ = tx.send(WsOut::Text(
-        json!({ "t": "ready", "serverTime": now_ms() }).to_string(),
-    ));
+    let _ = tx
+        .send(WsOut::Text(
+            json!({ "t": "ready", "serverTime": now_ms() }).to_string(),
+        ))
+        .await;
 
     let (sink, stream) = socket.split();
     // 设备连接不往画面队列里放东西，给一个用不到的槽位即可。
@@ -202,10 +215,10 @@ async fn handle_device(
                 handle_device_text(&state, user_id, &key, &tx, text.as_str()).await;
             }
             Ok(Some(Ok(Message::Binary(data)))) => {
-                handle_device_binary(&state, &key, data.as_ref()).await;
+                handle_device_binary(&state, &key, data).await;
             }
             Ok(Some(Ok(Message::Ping(payload)))) => {
-                let _ = tx.send(WsOut::Pong(payload.to_vec()));
+                try_send_out(&tx, WsOut::Pong(payload.to_vec()));
             }
             Ok(Some(Ok(Message::Pong(_)))) => {}
             Ok(Some(Ok(Message::Close(_)))) => break,
@@ -221,7 +234,7 @@ async fn handle_device_text(
     state: &Arc<AppState>,
     user_id: i64,
     key: &str,
-    tx: &mpsc::UnboundedSender<WsOut>,
+    tx: &mpsc::Sender<WsOut>,
     text: &str,
 ) {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
@@ -317,9 +330,10 @@ async fn handle_device_text(
             handle_device_webrtc(state, user_id, key, &value).await;
         }
         "ping" => {
-            let _ = tx.send(WsOut::Text(
-                json!({ "t": "pong", "ts": now_ms() }).to_string(),
-            ));
+            try_send_out(
+                tx,
+                WsOut::Text(json!({ "t": "pong", "ts": now_ms() }).to_string()),
+            );
         }
         _ => {}
     }
@@ -394,11 +408,11 @@ async fn handle_device_p2p(state: &Arc<AppState>, user_id: i64, key: &str, value
             .unwrap_or("device rejected p2p");
         json!({ "t": "p2p", "request": request, "event": "reject", "msg": msg })
     };
-    let _ = viewer.tx.send(WsOut::Text(message.to_string()));
+    try_send_out(&viewer.tx, WsOut::Text(message.to_string()));
 }
 
-async fn handle_device_binary(state: &Arc<AppState>, key: &str, data: &[u8]) {
-    let Ok((header, payload)) = decode_tunnel_frame(data) else {
+async fn handle_device_binary(state: &Arc<AppState>, key: &str, data: Bytes) {
+    let Ok((header, payload)) = decode_tunnel_frame(&data) else {
         state.metrics.add_error();
         return;
     };
@@ -410,7 +424,7 @@ async fn handle_device_binary(state: &Arc<AppState>, key: &str, data: &[u8]) {
         state.metrics.add_error();
         return;
     }
-    let session = state.sessions.read().await.get(&header.session).cloned();
+    let session = state.session_route(header.session).await;
     if let Some(session) = session {
         if session.device_key == key {
             let bytes = payload.len() as u64;
@@ -418,36 +432,30 @@ async fn handle_device_binary(state: &Arc<AppState>, key: &str, data: &[u8]) {
             state.metrics.add_down(bytes);
             // 画面帧进「只留最新」的队列：主控端带宽不够时宁可丢帧，也别把
             // 延迟越积越大。应用消息（JSON）和音频等其余二进制帧仍按原样排队。
+            // `Bytes` 的 clone 只加引用计数，整帧数据不再逐次复制。
             let dropped = if header.kind == TunnelKind::Json {
-                session
-                    .viewer_tx
-                    .send(WsOut::Binary(data.to_vec()))
-                    .is_err()
+                !try_send_out(&session.viewer_tx, WsOut::Binary(data.clone()))
             } else {
                 match decode_frame(payload) {
                     Ok((frame, _)) => match frame.codec {
                         FrameCodec::Jpeg => {
                             session
                                 .media
-                                .put_jpeg(data.to_vec(), frame.stream_id, frame.seq)
+                                .put_jpeg(data.clone(), frame.stream_id, frame.seq)
                         }
-                        FrameCodec::H264 => session.media.put_h264(
-                            data.to_vec(),
-                            frame.stream_id,
-                            frame.seq,
-                            frame.is_keyframe(),
-                        ),
-                        _ => session
-                            .viewer_tx
-                            .send(WsOut::Binary(data.to_vec()))
-                            .is_err(),
+                        FrameCodec::H264 => {
+                            session.media.put_h264(
+                                data.clone(),
+                                frame.stream_id,
+                                frame.seq,
+                                frame.is_keyframe(),
+                            )
+                        }
+                        _ => !try_send_out(&session.viewer_tx, WsOut::Binary(data.clone())),
                     },
                     // 认不出媒体头就按普通二进制帧原样转发：协议允许上层带着
                     // 自己的负载走隧道，不能因为服务器不认识就把它吞掉。
-                    Err(_) => session
-                        .viewer_tx
-                        .send(WsOut::Binary(data.to_vec()))
-                        .is_err(),
+                    Err(_) => !try_send_out(&session.viewer_tx, WsOut::Binary(data.clone())),
                 }
             };
             if dropped {
@@ -465,7 +473,7 @@ async fn handle_view(
     restricted: Option<String>,
 ) {
     let viewer_id = state.alloc_viewer();
-    let (tx, rx) = mpsc::unbounded_channel::<WsOut>();
+    let (tx, rx) = mpsc::channel::<WsOut>(WS_QUEUE_CAPACITY);
     let media = Arc::new(MediaSlot::default());
     state.viewers.write().await.insert(
         viewer_id,
@@ -478,14 +486,17 @@ async fn handle_view(
         },
     );
 
-    let _ = tx.send(WsOut::Text(
-        json!({ "t": "ready", "serverTime": now_ms() }).to_string(),
-    ));
+    // 刚建好的连接队列是空的，await 保留这条关键消息不丢。
+    let _ = tx
+        .send(WsOut::Text(
+            json!({ "t": "ready", "serverTime": now_ms() }).to_string(),
+        ))
+        .await;
     let devices = match &restricted {
         Some(device_id) => state.quick_devices_message(user_id, device_id).await,
         None => state.devices_message(user_id).await,
     };
-    let _ = tx.send(WsOut::Text(devices));
+    let _ = tx.send(WsOut::Text(devices)).await;
 
     let (sink, stream) = socket.split();
     let writer = tokio::spawn(write_loop(sink, rx, media.clone()));
@@ -510,10 +521,10 @@ async fn handle_view(
                 .await;
             }
             Ok(Some(Ok(Message::Binary(data)))) => {
-                handle_view_binary(&state, viewer_id, user_id, data.as_ref()).await;
+                handle_view_binary(&state, viewer_id, user_id, data).await;
             }
             Ok(Some(Ok(Message::Ping(payload)))) => {
-                let _ = tx.send(WsOut::Pong(payload.to_vec()));
+                try_send_out(&tx, WsOut::Pong(payload.to_vec()));
             }
             Ok(Some(Ok(Message::Pong(_)))) => {}
             Ok(Some(Ok(Message::Close(_)))) => break,
@@ -535,7 +546,7 @@ async fn handle_view_text(
     user_id: i64,
     viewer_device_id: &str,
     restricted: Option<&str>,
-    tx: &mpsc::UnboundedSender<WsOut>,
+    tx: &mpsc::Sender<WsOut>,
     text: &str,
 ) {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
@@ -690,9 +701,10 @@ async fn handle_view_text(
             handle_view_webrtc(state, viewer_id, user_id, restricted, tx, &value).await;
         }
         "ping" => {
-            let _ = tx.send(WsOut::Text(
-                json!({ "t": "pong", "ts": now_ms() }).to_string(),
-            ));
+            try_send_out(
+                tx,
+                WsOut::Text(json!({ "t": "pong", "ts": now_ms() }).to_string()),
+            );
         }
         _ => {}
     }
@@ -708,7 +720,7 @@ async fn handle_view_p2p(
     viewer_id: u64,
     user_id: i64,
     restricted: Option<&str>,
-    tx: &mpsc::UnboundedSender<WsOut>,
+    tx: &mpsc::Sender<WsOut>,
     value: &Value,
 ) {
     let Some(request) = value
@@ -777,15 +789,18 @@ async fn handle_view_p2p(
         // 设备刚好掉线：撤掉登记，明确告诉主控端走中转，别让它干等。
         state.take_p2p(viewer_id, request, &key).await;
         state.metrics.add_dropped();
-        let _ = tx.send(WsOut::Text(
-            json!({
-                "t": "p2p",
-                "request": request,
-                "event": "reject",
-                "msg": "device offline"
-            })
-            .to_string(),
-        ));
+        try_send_out(
+            tx,
+            WsOut::Text(
+                json!({
+                    "t": "p2p",
+                    "request": request,
+                    "event": "reject",
+                    "msg": "device offline"
+                })
+                .to_string(),
+            ),
+        );
     }
 }
 
@@ -798,7 +813,7 @@ async fn handle_view_webrtc(
     viewer_id: u64,
     user_id: i64,
     restricted: Option<&str>,
-    tx: &mpsc::UnboundedSender<WsOut>,
+    tx: &mpsc::Sender<WsOut>,
     value: &Value,
 ) {
     if !state.webrtc.enabled {
@@ -862,15 +877,18 @@ async fn handle_view_webrtc(
             .to_string();
             if !state.send_to_device(&key, WsOut::Text(message)).await {
                 state.finish_webrtc(viewer_id, request).await;
-                let _ = tx.send(WsOut::Text(
-                    json!({
-                        "t": "webrtc",
-                        "request": request,
-                        "event": "reject",
-                        "msg": "device offline"
-                    })
-                    .to_string(),
-                ));
+                try_send_out(
+                    tx,
+                    WsOut::Text(
+                        json!({
+                            "t": "webrtc",
+                            "request": request,
+                            "event": "reject",
+                            "msg": "device offline"
+                        })
+                        .to_string(),
+                    ),
+                );
             }
         }
         "ice" => {
@@ -990,7 +1008,7 @@ async fn handle_device_webrtc(state: &Arc<AppState>, user_id: i64, key: &str, va
         }
         _ => return,
     };
-    let _ = viewer.tx.send(WsOut::Text(message.to_string()));
+    try_send_out(&viewer.tx, WsOut::Text(message.to_string()));
 }
 
 /// SDP 只接受字符串、必须像一份 SDP；限制 16 KiB 防止被当成通用信使。
@@ -1048,8 +1066,8 @@ fn webrtc_ice(value: Option<&Value>) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-async fn handle_view_binary(state: &Arc<AppState>, viewer_id: u64, user_id: i64, data: &[u8]) {
-    let Ok((header, payload)) = decode_tunnel_frame(data) else {
+async fn handle_view_binary(state: &Arc<AppState>, viewer_id: u64, user_id: i64, data: Bytes) {
+    let Ok((header, payload)) = decode_tunnel_frame(&data) else {
         state.metrics.add_error();
         return;
     };
@@ -1057,7 +1075,7 @@ async fn handle_view_binary(state: &Arc<AppState>, viewer_id: u64, user_id: i64,
         state.metrics.add_error();
         return;
     }
-    let session = state.sessions.read().await.get(&header.session).cloned();
+    let session = state.session_route(header.session).await;
     if let Some(session) = session {
         if session.viewer_id == viewer_id && session.user_id == user_id {
             // 网页端每渲染一帧回一条 `video.ack`：画面队列据此控制「在途」帧数。
@@ -1072,7 +1090,7 @@ async fn handle_view_binary(state: &Arc<AppState>, viewer_id: u64, user_id: i64,
             session.stats.up.fetch_add(bytes, Ordering::Relaxed);
             state.metrics.add_up(bytes);
             if !state
-                .send_to_device(&session.device_key, WsOut::Binary(data.to_vec()))
+                .send_to_device(&session.device_key, WsOut::Binary(data))
                 .await
             {
                 state.metrics.add_dropped();
@@ -1100,7 +1118,7 @@ fn video_ack_seq(payload: &[u8]) -> Option<u32> {
 /// 回一条 `open.err`，并把错误码计入指标。
 fn send_open_err(
     state: &AppState,
-    tx: &mpsc::UnboundedSender<WsOut>,
+    tx: &mpsc::Sender<WsOut>,
     request: u32,
     device_id: &str,
     code: u16,
@@ -1115,24 +1133,33 @@ fn send_open_err(
         "msg": msg
     })
     .to_string();
-    let _ = tx.send(WsOut::Text(message));
+    try_send_out(tx, WsOut::Text(message));
 }
 
 /// 一个连接只有一个写循环：控制消息和画面帧都从这里出。
 ///
 /// 画面帧走 `MediaSlot`（只保留最新的，见 [`MediaSlot`] 的说明），控制消息
-/// 走无界队列 —— 主控端慢的时候画面可以丢，`video.sub.ok` / `pong` 不能。
-async fn write_loop<S>(mut sink: S, mut rx: mpsc::UnboundedReceiver<WsOut>, media: Arc<MediaSlot>)
+/// 走有界队列 —— 主控端慢的时候画面可以丢，队列满时丢的是当前这一条，
+/// 不会把服务端内存拖爆。`MediaSlot` 有新帧或确认时用 Notify 唤醒这里，
+/// 空闲连接不再每 5ms 醒一次。
+async fn write_loop<S>(mut sink: S, mut rx: mpsc::Receiver<WsOut>, media: Arc<MediaSlot>)
 where
     S: futures_util::Sink<Message> + Unpin,
 {
     loop {
+        // 先把窗口允许、队列里又攒着的画面发掉。
+        while media.ready() {
+            let Some(frame) = media.take() else { break };
+            if sink.send(Message::Binary(frame)).await.is_err() {
+                return;
+            }
+        }
         tokio::select! {
             out = rx.recv() => {
                 let Some(out) = out else { break };
                 let message = match out {
                     WsOut::Text(text) => Message::Text(text.into()),
-                    WsOut::Binary(data) => Message::Binary(data.into()),
+                    WsOut::Binary(data) => Message::Binary(data),
                     WsOut::Ping(data) => Message::Ping(data.into()),
                     WsOut::Pong(data) => Message::Pong(data.into()),
                     WsOut::Close => {
@@ -1144,31 +1171,18 @@ where
                     break;
                 }
             }
-            // 画面队列用短轮询而不是 Notify：丢帧/合并都发生在这个队列上，
-            // 轮询只有「有新帧就发」一个语义，不会漏信号；5ms 的唤醒开销
-            // 对一台服务器上同时观看的几路主控端可以忽略。
-            _ = tokio::time::sleep(Duration::from_millis(5)) => {
-                // 上一帧没被确认之前不再发下一帧：慢链路上只丢帧不够，
-                // 内核和中间设备的缓冲照样会攒出好几秒的延迟。
-                if media.ready() {
-                    if let Some(frame) = media.take() {
-                        if sink.send(Message::Binary(frame.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
+            _ = media.wait() => {}
         }
     }
 }
 
-fn spawn_ping(tx: mpsc::UnboundedSender<WsOut>) -> tokio::task::JoinHandle<()> {
+fn spawn_ping(tx: mpsc::Sender<WsOut>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(PING_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            if tx.send(WsOut::Ping(Vec::new())).is_err() {
+            if tx.is_closed() || !try_send_out(&tx, WsOut::Ping(Vec::new())) {
                 break;
             }
         }

@@ -82,6 +82,8 @@ CREATE TABLE IF NOT EXISTS audits (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audits_user ON audits(user_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audits_controller ON audits(user_id, controller_device_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audits_controlled ON audits(user_id, controlled_device_id, started_at DESC);
 
 -- 一次性连接链接：短期有效、只能消费一次。
 -- 只存令牌哈希，明文链接只在签发时返回一次。
@@ -322,6 +324,11 @@ impl Db {
 
     fn from_connection(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL").ok();
+        // WAL 下 NORMAL 仍然保证进程崩溃不丢已提交事务，只是断电可能丢最后几条；
+        // 换来的是登录/审计/设备更新这些写路径不再每次都 fsync。
+        conn.pragma_update(None, "synchronous", "NORMAL").ok();
+        // CLI 与服务器同时开库时等锁而不是立刻报 database is locked。
+        conn.pragma_update(None, "busy_timeout", 5000).ok();
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
@@ -771,6 +778,34 @@ impl Db {
              FROM devices WHERE user_id = ?1 ORDER BY name COLLATE NOCASE, id",
         )?;
         let rows = stmt.query_map(params![user_id], |row| {
+            Ok(DeviceRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                os: row.get(2)?,
+                version: row.get(3)?,
+                last_seen: row.get(4)?,
+                controllable: row.get::<_, i64>(5)? != 0,
+                gpu: row.get(6)?,
+                ip: row.get(7)?,
+                local_id: row.get(8)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// 按本机识别码查当前账号下的设备。
+    ///
+    /// 识别码由客户端各自随机生成，理论上可能重复，所以返回列表；
+    /// 走 `idx_devices_local_id`，不再全量取回后在内存里过滤。
+    pub fn devices_by_local_id(&self, user_id: i64, local_id: &str) -> Result<Vec<DeviceRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, os, version, last_seen, controllable, gpu, ip, local_id
+             FROM devices WHERE user_id = ?1 AND local_id = ?2
+             ORDER BY name COLLATE NOCASE, id",
+        )?;
+        let rows = stmt.query_map(params![user_id, local_id], |row| {
             Ok(DeviceRow {
                 id: row.get(0)?,
                 name: row.get(1)?,

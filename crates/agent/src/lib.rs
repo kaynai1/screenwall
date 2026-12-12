@@ -18,6 +18,7 @@ pub mod h264;
 pub mod input;
 pub mod nat;
 pub mod nv12;
+pub mod outbox;
 pub mod power;
 pub mod quic;
 pub mod server;

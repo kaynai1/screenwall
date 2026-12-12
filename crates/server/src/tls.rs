@@ -1,18 +1,29 @@
-//! 可选的 TLS 监听：把 rustls 接在现有 TCP 监听层，路由与 WS 升级逻辑保持不变。
+//! 监听层：可选的 TLS 终结，以及明文路径的 TCP_NODELAY。
 //!
-//! 未配置证书时服务器仍然直接使用 `tokio::net::TcpListener` 的明文实现。
+//! TLS 握手从 accept 循环里移出去了：一个只建 TCP、不发 ClientHello 的慢客户端
+//! 以前会卡住整个接收循环，让全站新连接停摆。现在每次握手都是独立任务并带超时，
+//! 完成的连接通过有界队列交给 axum；同时用信号量限制并发握手数，防止握手洪泛。
 
 use std::fs::File;
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use rustls::ServerConfig;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Semaphore};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
+
+/// 单次 TLS 握手的上限；超时就丢弃这条连接，不占着并发额度。
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 已握手完成、等待 axum 取走的连接上限。
+const HANDSHAKE_BACKLOG: usize = 256;
+/// 同时进行的 TLS 握手上限。
+const HANDSHAKE_CONCURRENCY: usize = 256;
 
 /// 读取 PEM 证书链与私钥，构造 rustls 服务端配置。
 ///
@@ -48,16 +59,103 @@ pub fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<Arc<Serve
 
 /// 在 TCP 监听层完成 TLS 握手；握手失败只丢弃该连接，不影响服务器。
 pub struct TlsListener {
-    inner: TcpListener,
-    acceptor: TlsAcceptor,
+    local: SocketAddr,
+    accepted: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    accept_task: tokio::task::JoinHandle<()>,
 }
 
 impl TlsListener {
     pub fn new(inner: TcpListener, config: Arc<ServerConfig>) -> Self {
+        let local = inner
+            .local_addr()
+            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+        let acceptor = TlsAcceptor::from(config);
+        let (tx, accepted) = mpsc::channel(HANDSHAKE_BACKLOG);
+        let permits = Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY));
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, addr) = match inner.accept().await {
+                    Ok(conn) => conn,
+                    Err(error) => {
+                        tracing::warn!("接受 TCP 连接失败: {error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                // 握手并发已满时直接丢弃，避免攻击者用大量半开连接堆任务。
+                let permit = match permits.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        tracing::warn!("TLS 握手并发已满，丢弃来自 {addr} 的连接");
+                        continue;
+                    }
+                };
+                let acceptor = acceptor.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                        Ok(Ok(tls)) => {
+                            // axum 侧的接收队列满时等一等，形成背压。
+                            let _ = tx.send((tls, addr)).await;
+                        }
+                        Ok(Err(error)) => {
+                            tracing::debug!("TLS 握手失败（{addr}）: {error}");
+                        }
+                        Err(_) => {
+                            tracing::debug!("TLS 握手超时（{addr}）");
+                        }
+                    }
+                });
+            }
+        });
         Self {
-            inner,
-            acceptor: TlsAcceptor::from(config),
+            local,
+            accepted,
+            accept_task,
         }
+    }
+}
+
+impl Drop for TlsListener {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+/// 明文监听：统一设置 TCP_NODELAY，避免小包被 Nagle 拖到 40ms。
+pub struct NoDelayListener {
+    inner: TcpListener,
+}
+
+impl NoDelayListener {
+    pub fn new(inner: TcpListener) -> Self {
+        Self { inner }
+    }
+}
+
+impl axum::serve::Listener for NoDelayListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (stream, addr);
+                }
+                Err(error) => {
+                    tracing::warn!("接受 TCP 连接失败: {error}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
     }
 }
 
@@ -68,6 +166,14 @@ impl TlsListener {
 #[derive(Debug, Clone, Copy)]
 pub struct PeerAddr(pub SocketAddr);
 
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TcpListener>>
+    for PeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TcpListener>) -> Self {
+        PeerAddr(*stream.remote_addr())
+    }
+}
+
 impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>>
     for PeerAddr
 {
@@ -76,10 +182,10 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsL
     }
 }
 
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TcpListener>>
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, NoDelayListener>>
     for PeerAddr
 {
-    fn connect_info(stream: axum::serve::IncomingStream<'_, TcpListener>) -> Self {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, NoDelayListener>) -> Self {
         PeerAddr(*stream.remote_addr())
     }
 }
@@ -90,25 +196,17 @@ impl axum::serve::Listener for TlsListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            let (stream, addr) = match self.inner.accept().await {
-                Ok(conn) => conn,
-                Err(error) => {
-                    tracing::warn!("接受 TCP 连接失败: {error}");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            let _ = stream.set_nodelay(true);
-            match self.acceptor.accept(stream).await {
-                Ok(tls) => return (tls, addr),
-                Err(error) => {
-                    tracing::debug!("TLS 握手失败（{addr}）: {error}");
+            match self.accepted.recv().await {
+                Some(connection) => return connection,
+                None => {
+                    // accept 任务意外结束：慢一点重试，避免忙等。
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
         }
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.inner.local_addr()
+        Ok(self.local)
     }
 }

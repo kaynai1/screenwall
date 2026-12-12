@@ -27,6 +27,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::cloud;
+use crate::outbox::VideoOutbox;
 use crate::server::AgentState;
 use crate::session::constant_time_eq;
 
@@ -438,10 +439,26 @@ where
 
     // 输出统一走通道：会话任务和读循环都能往里写，由写任务独占 sink。
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMessage>();
+    // 视频帧只留最新一帧，写任务被对端卡住时覆盖而不是排队。
+    let video_out = VideoOutbox::new();
+    let writer_video = video_out.clone();
     let writer = tokio::spawn(async move {
-        while let Some(message) = out_rx.recv().await {
-            if sink.send(message).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                biased;
+                message = out_rx.recv() => match message {
+                    Some(message) => {
+                        if sink.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                frame = writer_video.take() => {
+                    if sink.send(frame).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -565,6 +582,7 @@ where
                         // 授权要等人点按钮，不能卡住读循环。
                         let task_state = state.clone();
                         let task_out = out_tx.clone();
+                        let task_video = video_out.clone();
                         let task_sessions = sessions.clone();
                         tokio::spawn(async move {
                             cloud::open_session(
@@ -580,6 +598,7 @@ where
                                 // 是否免确认由宿主按「已授权设备免确认」设置决定。
                                 // 同账号 P2P 靠 token 标记免弹窗。
                                 same_account,
+                                &task_video,
                                 &task_out,
                                 &task_sessions,
                             )

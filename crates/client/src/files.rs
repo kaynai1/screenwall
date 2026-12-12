@@ -31,6 +31,15 @@ pub const MAX_DIRECTORY_DEPTH: usize = 64;
 /// 单次整目录下载最多展开的文件数，防止误选盘符根目录时把队列撑爆。
 pub const MAX_DIRECTORY_FILES: usize = 20_000;
 
+/// 下载写队列里的任务：数据块，或「前面都已落盘」的同步屏障。
+///
+/// `file.done` / `file.complete` / `file.cancel` 必须等已入队的数据块全部
+/// 写完再处理，否则校验哈希时会少最后几块，或者取消后又被旧块写回去。
+enum DownloadJob {
+    Chunk(FileChunk),
+    Flush(oneshot::Sender<()>),
+}
+
 /// 一次上传/下载的客户端状态。
 #[derive(Default)]
 pub struct Hub {
@@ -48,6 +57,9 @@ pub struct Hub {
     lists: HashMap<u16, oneshot::Sender<FileListOk>>,
     tid_seq: u16,
     group_seq: u64,
+    /// 下载数据块队列：WS 读循环只入队，解码/写盘/哈希在独立任务里顺序完成，
+    /// 大文件传输时不会把画面帧和输入事件堵在后面。
+    chunk_tx: Option<tokio::sync::mpsc::Sender<DownloadJob>>,
 }
 
 /// 一个已排队的下载请求，等空位时再由客户端发起 `file.get`。
@@ -984,7 +996,11 @@ async fn run_download_start(
         file.set_len(resume)
             .map_err(|error| format!("截断下载分片失败: {error}"))?;
     }
-    let hasher = hash_prefix(&part, resume)?;
+    // 续传时要在已有分片上重算整段 SHA256；几 GB 的文件不能占着异步线程读盘。
+    let part_for_hash = part.clone();
+    let hasher = tokio::task::spawn_blocking(move || hash_prefix(&part_for_hash, resume))
+        .await
+        .map_err(|error| format!("校验下载分片任务失败: {error}"))??;
     if resume == item.size {
         // 分片已经完整（上次收完但没来得及收尾），直接校验改名，不再要数据。
         file.seek(SeekFrom::End(0))
@@ -1202,10 +1218,12 @@ pub async fn on_message(
             known
         }
         Message::FileChunk(chunk) => {
-            write_download_chunk(app, shared, chunk).await;
+            queue_download_chunk(app, shared, chunk).await;
             true
         }
         Message::FileDone(done) => {
+            // 先等数据块落盘，`file.complete` 校验时才能看到完整文件。
+            flush_download_chunks(shared).await;
             let freed = handle_file_done(app, shared, done);
             if freed {
                 schedule_downloads(app, shared);
@@ -1213,6 +1231,8 @@ pub async fn on_message(
             true
         }
         Message::FileComplete(complete) => {
+            // 收尾要读完整文件比对 SHA256，先冲掉队列里的数据块。
+            flush_download_chunks(shared).await;
             let freed = finalize_or_finish(app, shared, complete);
             if freed {
                 schedule_downloads(app, shared);
@@ -1220,6 +1240,8 @@ pub async fn on_message(
             true
         }
         Message::FileCancel(cancel) => {
+            // 取消前先把已入队的块写完，避免旧块在 `recv` 移除后写进新任务。
+            flush_download_chunks(shared).await;
             let (recv, group) = {
                 let mut hub = shared.files.lock().unwrap();
                 hub.sends.remove(&cancel.tid);
@@ -1250,73 +1272,142 @@ pub async fn on_message(
     }
 }
 
-async fn write_download_chunk(app: &AppHandle, shared: &Shared, chunk: FileChunk) {
-    let ack = {
+/// 把下载数据块交给独立写任务。
+///
+/// WS 读循环只做入队并等待空位；队列由单个任务顺序消费，偏移不会乱序。
+/// 队列满时 `send` 会反压读循环（而不是丢块），对端没守窗口时也只是
+/// 暂时少读几条消息，不会把文件写坏。
+async fn queue_download_chunk(
+    app: &AppHandle,
+    shared: &std::sync::Arc<Shared>,
+    chunk: FileChunk,
+) {
+    let tx = {
         let mut hub = shared.files.lock().unwrap();
-        let Some(recv) = hub.recv.get_mut(&chunk.tid) else {
-            return;
-        };
-        let data = match base64::engine::general_purpose::STANDARD.decode(chunk.data.as_bytes()) {
-            Ok(data) => data,
-            Err(_) => return,
-        };
-        // 旧版被控端不支持续传，会无视 accept.offset 从 0 重发：清掉前缀后重收。
-        if recv.resume > 0 && chunk.offset == 0 {
-            recv.file.set_len(0).ok();
-            if recv.file.seek(SeekFrom::Start(0)).is_err() {
-                return;
-            }
-            recv.hasher = Sha256::new();
-            recv.written = 0;
-            recv.last_progress = 0;
-            recv.resume = 0;
-            tracing::warn!(tid = chunk.tid, "被控端不支持下载续传，改为从 0 接收");
+        if let Some(tx) = hub.chunk_tx.clone() {
+            tx
+        } else {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<DownloadJob>(128);
+            let app = app.clone();
+            let shared = shared.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(job) = rx.recv().await {
+                    match job {
+                        DownloadJob::Chunk(chunk) => {
+                            let blocking_app = app.clone();
+                            let blocking_shared = shared.clone();
+                            let ack = tokio::task::spawn_blocking(move || {
+                                write_download_chunk_blocking(
+                                    &blocking_app,
+                                    &blocking_shared,
+                                    chunk,
+                                )
+                            })
+                            .await
+                            .unwrap_or(None);
+                            if let Some((tid, done, total)) = ack {
+                                let _ = tunnel(
+                                    &shared,
+                                    &Message::FileProgress(FileProgress {
+                                        tid,
+                                        done,
+                                        total,
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
+                        // 屏障：到此为止的块都已写完哈希，通知等待方继续。
+                        DownloadJob::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+            hub.chunk_tx = Some(tx.clone());
+            tx
         }
-        if chunk.offset != recv.written {
-            tracing::warn!(
-                tid = chunk.tid,
-                expected = recv.written,
-                got = chunk.offset,
-                "下载数据块偏移不连续"
-            );
-            return;
-        }
-        if let Err(error) = recv.file.write_all(&data) {
-            tracing::warn!(tid = chunk.tid, %error, "写下载文件失败");
-            return;
-        }
-        recv.hasher.update(&data);
-        recv.written += data.len() as u64;
-        let done = recv.written;
-        let total = recv.size;
-        let name = recv.name.clone();
-        let tid = recv.tid;
-        let group = recv.group;
-        let due = recv.written - recv.last_progress >= FILE_PROGRESS_STEP;
-        if due {
-            recv.last_progress = recv.written;
-        }
-        emit(
-            app,
-            json!({
-                "tid": tid,
-                "kind": "progress",
-                "direction": "download",
-                "group": group,
-                "name": name,
-                "done": done,
-                "total": total,
-            }),
-        );
-        due.then_some((tid, done, total))
     };
-    if let Some((tid, done, total)) = ack {
-        let _ = tunnel(
-            shared,
-            &Message::FileProgress(FileProgress { tid, done, total }),
-        )
-        .await;
+    if tx.send(DownloadJob::Chunk(chunk)).await.is_err() {
+        tracing::warn!("下载写任务已退出，丢弃一块");
     }
+}
+
+/// 等已入队的下载块全部写完（`file.done` / `file.complete` / `file.cancel`
+/// 处理前调用，保证哈希与收尾看到的是完整文件）。
+async fn flush_download_chunks(shared: &std::sync::Arc<Shared>) {
+    let tx = shared.files.lock().unwrap().chunk_tx.clone();
+    let Some(tx) = tx else {
+        return;
+    };
+    let (done_tx, done_rx) = oneshot::channel();
+    if tx.send(DownloadJob::Flush(done_tx)).await.is_ok() {
+        let _ = done_rx.await;
+    }
+}
+
+/// 解码、写入分片并更新哈希；在阻塞线程池里执行。
+///
+/// 返回值是要回给被控端的进度确认（`tid, done, total`）。
+fn write_download_chunk_blocking(
+    app: &AppHandle,
+    shared: &Shared,
+    chunk: FileChunk,
+) -> Option<(u16, u64, u64)> {
+    let mut hub = shared.files.lock().unwrap();
+    let recv = hub.recv.get_mut(&chunk.tid)?;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(chunk.data.as_bytes())
+        .ok()?;
+    // 旧版被控端不支持续传，会无视 accept.offset 从 0 重发：清掉前缀后重收。
+    if recv.resume > 0 && chunk.offset == 0 {
+        recv.file.set_len(0).ok();
+        if recv.file.seek(SeekFrom::Start(0)).is_err() {
+            return None;
+        }
+        recv.hasher = Sha256::new();
+        recv.written = 0;
+        recv.last_progress = 0;
+        recv.resume = 0;
+        tracing::warn!(tid = chunk.tid, "被控端不支持下载续传，改为从 0 接收");
+    }
+    if chunk.offset != recv.written {
+        tracing::warn!(
+            tid = chunk.tid,
+            expected = recv.written,
+            got = chunk.offset,
+            "下载数据块偏移不连续"
+        );
+        return None;
+    }
+    if let Err(error) = recv.file.write_all(&data) {
+        tracing::warn!(tid = chunk.tid, %error, "写下载文件失败");
+        return None;
+    }
+    recv.hasher.update(&data);
+    recv.written += data.len() as u64;
+    let done = recv.written;
+    let total = recv.size;
+    let name = recv.name.clone();
+    let tid = recv.tid;
+    let group = recv.group;
+    let due = recv.written - recv.last_progress >= FILE_PROGRESS_STEP;
+    if due {
+        recv.last_progress = recv.written;
+    }
+    emit(
+        app,
+        json!({
+            "tid": tid,
+            "kind": "progress",
+            "direction": "download",
+            "group": group,
+            "name": name,
+            "done": done,
+            "total": total,
+        }),
+    );
+    due.then_some((tid, done, total))
 }
 
 /// 处理 `file.done`；返回 true 表示释放了一个下载并发名额。

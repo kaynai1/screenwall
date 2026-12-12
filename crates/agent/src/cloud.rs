@@ -33,6 +33,7 @@ use crate::clipboard;
 use crate::display::{self, MonitorRect};
 use crate::files::{self, RecvSession};
 use crate::input;
+use crate::outbox::VideoOutbox;
 use crate::power;
 use crate::server::{AgentState, ApprovalRequest};
 use crate::stats;
@@ -211,10 +212,26 @@ async fn connect_once(
 
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMessage>();
+    // 视频帧单独走「只留最新」的单槽：写任务被网络卡住时覆盖旧帧，不排队。
+    let video_out = VideoOutbox::new();
+    let writer_out = video_out.clone();
     let writer = tokio::spawn(async move {
-        while let Some(message) = out_rx.recv().await {
-            if sink.send(message).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                biased;
+                message = out_rx.recv() => match message {
+                    Some(message) => {
+                        if sink.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                frame = writer_out.take() => {
+                    if sink.send(frame).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -234,7 +251,16 @@ async fn connect_once(
 
         match message {
             WsMessage::Text(text) => {
-                handle_control(&state, options, text.as_str(), &out_tx, &sessions, webrtc).await;
+                handle_control(
+                    &state,
+                    options,
+                    text.as_str(),
+                    &out_tx,
+                    &video_out,
+                    &sessions,
+                    webrtc,
+                )
+                .await;
             }
             WsMessage::Binary(data) => dispatch(&data, &sessions),
             WsMessage::Ping(payload) => {
@@ -274,11 +300,13 @@ fn device_url(options: &CloudOptions, gpu: &str, ip: &str) -> Result<String> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_control(
     state: &Arc<AgentState>,
     options: &CloudOptions,
     text: &str,
     out: &mpsc::UnboundedSender<WsMessage>,
+    video: &Arc<VideoOutbox>,
     sessions: &Sessions,
     webrtc: &Arc<WebrtcHub>,
 ) {
@@ -327,6 +355,7 @@ async fn handle_control(
                 .to_string();
             let state = state.clone();
             let out = out.clone();
+            let video = video.clone();
             let sessions = sessions.clone();
             tokio::spawn(async move {
                 open_session(
@@ -336,6 +365,7 @@ async fn handle_control(
                     view_only,
                     trusted,
                     same_account,
+                    &video,
                     &out,
                     &sessions,
                 )
@@ -431,6 +461,7 @@ pub(crate) async fn open_session(
     view_only: bool,
     auto_approve: bool,
     same_account: bool,
+    video: &Arc<VideoOutbox>,
     out: &mpsc::UnboundedSender<WsMessage>,
     sessions: &Sessions,
 ) {
@@ -483,7 +514,15 @@ pub(crate) async fn open_session(
     } else {
         tracing::info!("主控端打开中转会话 {session}");
     }
-    session_task(session, state.clone(), out.clone(), rx, view_only).await;
+    session_task(
+        session,
+        state.clone(),
+        video.clone(),
+        out.clone(),
+        rx,
+        view_only,
+    )
+    .await;
 }
 
 pub(crate) fn dispatch(data: &[u8], sessions: &Sessions) {
@@ -592,6 +631,7 @@ pub fn apply_clipboard(sync: &ClipboardSync) {
 async fn session_task(
     session: u32,
     state: Arc<AgentState>,
+    video_outbox: Arc<VideoOutbox>,
     out: mpsc::UnboundedSender<WsMessage>,
     mut rx: mpsc::UnboundedReceiver<Inner>,
     view_only: bool,
@@ -1211,7 +1251,7 @@ async fn session_task(
                                 let id = next_stream_id;
                                 next_stream_id = next_stream_id.wrapping_add(1).max(1);
                                 let session_id = session;
-                                let sender = out.clone();
+                                let video_out = video_outbox.clone();
                                 let video_traffic = traffic.clone();
                                 // 编码器创建失败时，编码线程会自己回退 MJPEG；
                                 // 这里只按主控端选择的编码回报 `video.sub.ok`。
@@ -1224,9 +1264,9 @@ async fn session_task(
                                             session_id,
                                             &frame,
                                         );
-                                        if sender.send(WsMessage::Binary(tunnel.into())).is_ok() {
-                                            video_traffic.add(bytes);
-                                        }
+                                        // 写任务慢时覆盖旧帧，不往内存里堆整帧。
+                                        video_out.put(WsMessage::Binary(tunnel.into()));
+                                        video_traffic.add(bytes);
                                     });
 
                                 let started = tokio::time::timeout(

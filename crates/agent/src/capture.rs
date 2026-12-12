@@ -686,6 +686,8 @@ fn encode_loop(
     let mut seq: u32 = 0;
     let mut last_jpeg: Option<Vec<u8>> = None;
     let mut last_sent = started - IDLE_RESEND_AFTER;
+    // 丢帧告警最多每秒一条：高画质下可能逐帧超限，不能把编码线程刷死。
+    let mut last_drop_log: Option<Instant> = None;
     let mut stats = EncodeStats::default();
 
     loop {
@@ -762,7 +764,9 @@ fn encode_loop(
             }
             None => {
                 stats.dropped += 1;
-                tracing::warn!(out_w, out_h, "画面帧降到最低质量仍超过中转上限，已丢弃");
+                if log_allowed(&mut last_drop_log, Instant::now()) {
+                    tracing::warn!(out_w, out_h, "画面帧降到最低质量仍超过中转上限，已丢弃");
+                }
             }
         }
 
