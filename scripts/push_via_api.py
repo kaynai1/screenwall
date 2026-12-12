@@ -143,6 +143,9 @@ class Pusher:
             子目录要拿它自己的 base sha 递归下去，用根树的 sha 会取错项。
             新增目录（远端还没有这一层）必须从 changes 里推出来，否则整棵
             新目录会被静默丢掉。
+
+            返回 None 表示这一层已经空了（目录被整体删除）：GitHub 拒绝
+            创建空 tree（422 Invalid tree info），父目录必须直接省略这个条目。
             """
             base = remote_tree(base_sha) if base_sha else {}
             local = by_dir.get(directory, {})
@@ -176,21 +179,27 @@ class Pusher:
                         }
                     )
                 elif name in child_dirs:
+                    child_sha = make_tree(
+                        child,
+                        existing["sha"]
+                        if existing and existing["type"] == "tree"
+                        else None,
+                    )
+                    if child_sha is None:
+                        continue
                     entries.append(
                         {
                             "path": name,
                             "mode": (existing or {}).get("mode", "040000"),
                             "type": "tree",
-                            "sha": make_tree(
-                                child,
-                                existing["sha"]
-                                if existing and existing["type"] == "tree"
-                                else None,
-                            ),
+                            "sha": child_sha,
                         }
                     )
                 elif existing:
                     entries.append(existing)
+
+            if not entries:
+                return None
 
             created = self.api(
                 "POST",
@@ -199,7 +208,10 @@ class Pusher:
             )
             return created["sha"]
 
-        return make_tree("", base_tree_sha)
+        root = make_tree("", base_tree_sha)
+        if root is None:
+            raise SystemExit("根目录为空，拒绝推送")
+        return root
 
 
 def changed_paths(parent, commit):

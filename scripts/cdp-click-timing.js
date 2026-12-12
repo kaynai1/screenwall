@@ -116,7 +116,7 @@ async function main() {
     return { before, after: last, timeout: true };
   }
 
-  const targets = ["群控", "设置", "屏幕墙", "文件传输", "远程协助", "服务器管理"];
+  const targets = ["群控", "设置", "屏幕墙", "文件传输", "远程协助"];
   for (const name of targets) {
     const coord = items[name];
     if (!coord) {

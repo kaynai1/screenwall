@@ -12,7 +12,6 @@ import {
   connectByLink as apiConnectByLink,
   enterLocalMode as apiEnterLocalMode,
   getDirectState,
-  prewarmPanel,
   setDirectEnabled,
   subscribeAccount,
   subscribeConnectLink,
@@ -38,7 +37,6 @@ import FilesPage from "./pages/FilesPage";
 import GamepadPage from "./pages/GamepadPage";
 import GroupPage from "./pages/GroupPage";
 import LoginPage from "./pages/LoginPage";
-import ServerPage from "./pages/ServerPage";
 import SettingsPage from "./pages/SettingsPage";
 import WallPage from "./pages/WallPage";
 import RemotePage from "./pages/RemotePage";
@@ -236,13 +234,6 @@ export default function App() {
       off();
     };
   }, [account?.loggedIn]);
-
-  // 后台预启动服务器管理面板子进程：用户第一次点「服务器管理」时
-  // 后端复用已启动进程直接返回握手，省掉首次 spawn + 握手的等待。
-  useEffect(() => {
-    if (!account?.loggedIn || account.quick) return;
-    void prewarmPanel().catch(() => {});
-  }, [account?.loggedIn, account?.quick]);
 
   // 被控端授权：事件 + 启动时补拉，避免窗口挂载前的事件丢失。
   useEffect(() => {
@@ -655,8 +646,6 @@ export default function App() {
         return <DevicesPage {...common} active={active} onOpenDevice={openDevice} />;
       case "audit":
         return <AuditPage {...common} active={active} />;
-      case "server":
-        return <ServerPage active={active} />;
       case "feedback":
         return <FeedbackPage {...common} active={active} />;
       case "gamepad":
@@ -717,7 +706,7 @@ export default function App() {
         <Topbar page={currentPage} />
         <div
           className={`page-shell ${
-            currentPage === "control" || currentPage === "server" ? "is-flush" : ""
+            currentPage === "control" ? "is-flush" : ""
           }`}
         >
           {/* 访问过的页面保留在 DOM 里，切回来只切 display。

@@ -2211,52 +2211,6 @@ export function subscribeGroupFrame(
   };
 }
 
-// ---------------------------------------------------------------- 服务器管理面板
-
-export type PanelStatus = {
-  available: boolean;
-  running: boolean;
-  error: string | null;
-};
-
-export function getPanelStatus(): Promise<PanelStatus> {
-  return invoke<PanelStatus>("get_panel_status");
-}
-
-/**
- * 后台预启动服务器管理面板（kaypanel），不显示。
- *
- * 用户真正点「服务器管理」时 backend 复用已启动的进程直接返回握手，
- * 省掉首次点进去时 spawn 子进程 + 读握手的等待。
- */
-export function prewarmPanel(): Promise<void> {
-  return invoke<void>("prewarm_panel");
-}
-
-export type PanelBounds = {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  /** 前端视口宽度（CSS 像素），Rust 侧据此换算 DIP。 */
-  viewportWidth: number;
-};
-
-/** 在内容区显示内嵌面板（kaypanel）。bounds 是 CSS 像素。 */
-export function showServerPanel(bounds: PanelBounds): Promise<void> {
-  return invoke<void>("show_server_panel", { bounds });
-}
-
-/** 隐藏内嵌面板；webview 与后台进程都保留，下次秒开。 */
-export function hideServerPanel(): Promise<void> {
-  return invoke<void>("hide_server_panel");
-}
-
-/** 窗口尺寸变化时同步面板几何位置。 */
-export function resizeServerPanel(bounds: PanelBounds): Promise<void> {
-  return invoke<void>("resize_server_panel", { bounds });
-}
-
 /** 官网与 GitHub 仓库地址；Rust 侧 `open_external` 只放行这两个。 */
 export const SITE_URL = "https://kaynai1.github.io/screenwall/";
 export const REPO_URL = "https://github.com/kaynai1/screenwall";

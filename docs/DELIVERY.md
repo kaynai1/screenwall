@@ -165,105 +165,6 @@
 
 ---
 
-## P6 —— 服务器管理（内嵌 KayPanel）（已完成）
-
-需求：在 ScreenWall 里直接管理多台 Linux 服务器，不另开应用、不切浏览器。屏幕墙管的是 Windows 机器的画面与键鼠，服务器管理管的是 Linux 主机的 SSH 运维，两者在同一个窗口里并列。
-
-### 方案：sidecar，不重写
-
-KayPanel 是 Go 写的 Linux 服务器管理面板，自带 SSH/SFTP/PTY、Docker/Compose 调用、告警推送、AI 运维助手、前端静态资源与登录/CSRF/审计逻辑。把它整体重写成 Rust 是数周工作量，而且要把鉴权、命令执行、文件操作这些高风险路径重新验证一遍；后续上游更新也无法合并。
-
-因此采用 **sidecar**：
-
-- 上游源码 vendor 在 `third_party/kaypanel/`（Go 1.23，MIT，上游 v0.14.1），`go.sum` 一并保留，构建可复现。
-- 只给 `main.go` 增加 `-sidecar` 模式：强制监听 `127.0.0.1:0`（回环随机端口），启动后向 stdout 输出一行握手 JSON，stdin 读到 EOF 时优雅退出。
-- 未修改上游的业务逻辑、鉴权逻辑与前端资源。
-- 许可与本地改动声明在 `third_party/kaypanel/THIRD-PARTY-NOTICE.md`。
-
-代价是安装包多一个 `kaypanel.exe`（约 9.4 MiB，未压缩）和多一套 Go 构建工具链；换来的是零重写风险、与上游同步的能力，以及面板内部行为完全保持原样。
-
-### 架构
-
-```
-侧边栏「管理 → 服务器管理」
-        │  PageKey = "server"
-        ▼
-ui/src/pages/ServerPage.tsx ── 量出内容区矩形（CSS 像素）
-        │  invoke show_server_panel({x, y, width, height})
-        ▼
-crates/client/src/panels.rs
-        │  首次进入：spawn kaypanel.exe -sidecar -config %APPDATA%\ScreenWall\kaypanel\config.yaml
-        │  ← stdout 第一行：{"url":"http://127.0.0.1:<随机端口>","token":"<一次性令牌>","pid":<pid>}
-        │  Window::add_child(WebviewUrl::External("<url>/api/desktop/login?token=<一次性令牌>"))
-        ▼
-子 WebView2（label `kaypanel-embed`，独立 WebView2 数据目录）
-        │  HTTP，仅回环
-        ▼
-kaypanel.exe（sidecar）── SSH ──> Linux 主机（目标机无需 Agent）
-```
-
-关键实现：
-
-| 位置 | 作用 |
-|---|---|
-| `third_party/kaypanel/main.go` | `-sidecar` 模式：回环随机端口、stdout 单行握手、stdin EOF 退出 |
-| `scripts/build-kaypanel.bat` | `go mod verify` + `go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=0.14.1"`，产物 `third_party\kaypanel\dist\kaypanel.exe` |
-| `crates/client/tauri.conf.json` | `bundle.resources` 把 `kaypanel.exe` 打进安装包 |
-| `crates/client/src/panels.rs` | 拉起/复用子进程、读握手、创建并摆位子 webview、切页隐藏、退出清理 |
-| `ui/src/pages/ServerPage.tsx` | 量内容区位置、窗口缩放时同步、离开页面时隐藏；页面本身只放加载/错误态 |
-| `ui/src/nav.ts` | 「管理」分区新增「服务器管理」，`PageKey` 增加 `"server"` |
-
-两个实现上的硬约束：
-
-1. **不用 iframe。** kaypanel 响应带 `X-Frame-Options: DENY` 与 `SameSite=Strict`，iframe 必然白屏。子 webview 是独立的浏览上下文，不受这两条限制，也不会与主界面的 CSS/JS 互相污染。
-2. **子 webview 用独立 WebView2 数据目录。** 主窗口通过 `additionalBrowserArgs` 建了共享 user data folder 的 environment；第二个 webview 用不同参数复用它时，WebView2 返回 `HRESULT(0x8007139F)`（`ERROR_INVALID_STATE`）。因此给面板单独一个数据目录 `%APPDATA%\ScreenWall\kaypanel\webview2`，顺便把面板的登录 cookie 与主窗口隔离。Tauri 的 `Window::add_child` 需要 `unstable` feature（`crates/client/Cargo.toml` 已启用）。
-
-### 握手与鉴权
-
-sidecar 模式下：
-
-- 只监听 `127.0.0.1:0`，由操作系统分配空闲端口；配置文件里的 `-listen` 被忽略，避免面板误暴露到局域网。
-- 一次性登录令牌由 kaypanel 进程内部随机生成，只经父子进程的私有 stdout 管道交给 Rust，不出现在命令行参数或环境变量里；Rust 用它拼出 `/api/desktop/login?token=...` 让内嵌 webview 免密进入。
-- 日志全部走 stderr；Rust 侧把 stderr 接到 `Stdio::null()`，避免管道写满卡住子进程（需要看子进程日志时应手动运行，见 [server-panel.md](server-panel.md) 的排障一节）。
-
-### 构建与打包
-
-- 依赖 **Go 1.23+**。
-- 先跑 `scripts\build-kaypanel.bat` 生成 `third_party\kaypanel\dist\kaypanel.exe`，再跑 `scripts\tauri-build.bat build --bundles nsis`。
-- `scripts\tauri-build.bat` 在发现 `dist\kaypanel.exe` 不存在时会自动调用 `build-kaypanel.bat`；Go 缺失时整次打包失败，不会静默产出一个缺面板的安装包。
-- 首次构建需要联网拉 Go 模块；脚本在未设置 `GOPROXY` 时默认 `https://goproxy.cn,direct`，Go 不在 `PATH` 时可用 `GO_BIN` 指定其 `bin` 目录。
-- 运行时定位顺序（`panels.rs` 的 `sidecar_path`）：Tauri `resource_dir()` → 可执行文件同目录 → 开发态仓库内 `third_party/kaypanel/dist/kaypanel.exe`。
-
-### 进程生命周期与清理
-
-- Rust 的 `Hub` 持有 `Child`、`ChildStdin` 与握手信息；重复进入页面复用同一个进程，不会起第二个实例。
-- **正常退出**：应用退出时先关 webview，再 drop `stdin`。子进程读到 EOF，走 kaypanel 自己的 5 秒优雅关闭流程。
-- **兜底**：drop `stdin` 后最多等 1.5 秒，仍未退出就 `kill` 并 `wait`。
-- **父进程崩溃**：操作系统关闭管道句柄，子进程同样读到 EOF 自行退出，不产生孤儿进程（已实测）。
-- **子进程先挂**：`ensure_started` 用 `try_wait` 检测，下次进入页面时清理旧状态并重新拉起。
-- **切页不销毁**：离开「服务器管理」只调用 `hide`，webview 与进程都保留，下次进入秒开；窗口缩放时前端重新量位置并调用 `resize_server_panel`。
-
-### 数据位置
-
-| 路径 | 内容 |
-|---|---|
-| `%APPDATA%\ScreenWall\kaypanel\config.yaml` | 面板配置：节点、SSH 凭据、告警与 AI 设置等 |
-| `%APPDATA%\ScreenWall\kaypanel\webview2\` | 内嵌面板独立的 WebView2 用户数据目录（cookie、缓存） |
-| `%APPDATA%\ScreenWall\logs\screenwall.log` | 主程序日志，包含「服务器管理面板已启动 / 已内嵌」等事件 |
-
-面板数据保存在本机，不走 ScreenWall 的账号与中转；它管理的是 SSH 可达的 Linux 主机。
-
-### 已知限制
-
-- **只能管理 Linux 主机（通过 SSH）**，不能管理 Windows 主机。Windows 机器归屏幕墙 / 远程控制模块管，两者不互通。
-- 目标机需要开启 SSH（默认 22 端口）并可被本机访问；这是面板直接发起的连接，不经过 ScreenWall 中转，也不使用 ScreenWall 的账号体系。
-- **首次使用需要在面板里「添加节点」**：填写地址、SSH 端口、用户名与密钥/密码，首次连接确认主机指纹（TOFU），之后指纹变化会拒绝连接。
-- 面板是独立的浅色主题，不跟随 ScreenWall 的浅色/深色主题；主界面与面板的 CSS/JS 互不影响。
-- 安装包因此需要附带 `kaypanel.exe`，打包机需要 Go 1.23+；CI 的处理见 [CI 文档](ci.md) 第 5 节。
-- 面板版本随 ScreenWall 安装包走（当前内置上游 v0.14.1），没有独立于 ScreenWall 的更新通道。
-
----
-
 ## 已知约束
 
 - 1080p 60fps 的编码在 16ms 左右，60fps 档实测 58–59；要稳定 60 需要硬件编码（Media Foundation / NVENC），列在 P2 后期评估。
@@ -272,7 +173,7 @@ sidecar 模式下：
 - 文件数据走 JSON + base64，体积膨胀约 33%；换来的是不需要改中转帧格式。实测 700 KB 上传约 0.16 秒。
 - 文件传输依赖当前控制会话：上传同一时间只支持 1 个批次，下载最多 3 个并发（其余排队，可取消）。上传断点续传按整文件 SHA256 匹配，只有重新选择同一个文件才会命中；下载续传按「设备 + 远程路径 + 大小」匹配，远程文件被替换（大小变化）会从头下载。上传分片在 `Downloads\ScreenWall\.screenwall-parts`，下载分片在 `.screenwall-downloads`，超过 7 天未续传会在下次传输时清理。
 - 整目录下载是逐个文件串行排队完成的，目录很大（上千个文件）时整体耗时按单文件带宽累加；递归上限 20000 个文件 / 64 层，超出会报错而不是静默截断。
-- 剪贴板支持文本（≤64K 字符）与图片（PNG ≤ 8 MiB），**文件剪贴板（复制粘贴文件）未做**；图片仅支持 24/32bpp `BI_RGB` 的 CF_DIB，16bpp / `BI_BITFIELDS` 的位图会跳过（避免错色），部分浏览器/截图工具可能落在这类格式上。同机自控只能验证「不会回传自己写入内容」的逻辑，跨机同步需要两台机器实测。
+- 剪贴板支持文本（≤64K 字符）、图片（PNG ≤ 8 MiB）与小文件（最多 8 个、合计 ≤8 MiB）；图片仅支持 24/32bpp `BI_RGB` 的 CF_DIB，16bpp / `BI_BITFIELDS` 的位图会跳过（避免错色），部分浏览器/截图工具可能落在这类格式上。文件剪贴板需要两端都协商 `clipboard.files`，接收端写到 `%TEMP%\ScreenWall-Clipboard\`。同机自控只能验证「不会回传自己写入内容」的逻辑，跨机同步需要两台机器实测。
 - 群控是 N 条独立会话：同账号设备免确认，预览带宽随设备数线性增长（直连/连接码会话仍要逐台授权）。
 - 声音默认走 Opus（64 kbps 起，24–96 kbps 自适应），与画面共享同一条 WSS 隧道；码率只按主控端播放缓冲调整，不感知链路丢包。WebView2 不支持 WebCodecs（或 Agent 编码器初始化失败）时回退到未压缩 PCM（48 kHz 立体声约 1.5 Mbps），弱网下仍可能挤占画质。只采默认输出设备的回环，不能只采某个应用；同机自控会把本机正在放的声音再播一遍（自测时的正常现象）。
 - 声音已支持系统回环与麦克风两种来源，麦克风来源带 AEC（NLMS + 延迟对齐 + 双讲检测 + 残留抑制，约 100 ms 滤波器）。AEC 的效果取决于外放音量、房间混响与设备延迟：强烈外放 + 大混响下仍会有残留回声，极端情况建议对端戴耳机。回环参考打不开时自动旁路为直通（日志会警告），`SCREENWALL_AEC=0` 可整体关闭。「没有输出设备 / 没有麦克风」分支返回 4110，但本机有设备，未在无声卡机器上实测。Opus 重采样为线性插值，采样率不是 48 kHz 的设备会有轻微音质损失。
@@ -295,7 +196,6 @@ sidecar 模式下：
 - 只有 MJPEG，没有 H.264 或硬件编码：1080p 30fps 在 16 ms 左右勉强够用，60 fps 档实测 58–59 帧，稳定 60 需要 Media Foundation / NVENC（列在 P2 后期评估）。
 - **屏幕墙「文件拖到哪块屏就发给哪台」（2026-11-25 已实现）**：屏幕墙卡片成为 drop 目标，拖入时高亮并提示「松开即发送到 <设备名>」，分别处理设备离线、正在发送、0 字节空文件、已有其它设备会话（二次确认后切换）几种情况，发送中/成功/失败都有卡片级反馈。文件传输依赖控制会话，所以 drop 时会先确认会话状态。
 - **UIPI 限制**：被控端是普通用户进程，目标程序以管理员权限运行时 `SendInput` 会被拦掉，控制不了那类窗口（如任务管理器、UAC 提权后的程序）。现在 Agent 会把 `SendInput` 的 `ERROR_ACCESS_DENIED` 判定为 UIPI 拦截，通过 `input.status` 告知主控端，界面提示「需要以管理员身份运行被控端」；以管理员运行 / 安装为服务仍是唯一根治办法。
-- **服务器管理内嵌 KayPanel（sidecar）**：只通过 SSH 管理 Linux 主机，不能管理 Windows 主机；面板固定浅色、与主界面主题独立；首次使用要手动「添加节点」。`kaypanel.exe` 随安装包分发，本地打包需要 Go 1.23+，CI 目前没有显式安装 Go（见 [CI 文档](ci.md) 第 5 节）。面板数据保存在 `%APPDATA%\ScreenWall\kaypanel\`，不走 ScreenWall 账号同步。
 
 ---
 
@@ -594,3 +494,4 @@ sidecar 模式下：
 | 同网段提示 | 设备 IP 与本机局域网地址前三段一致时显示「同网段」chip，提示可走局域网直连 |
 | 文件剪贴板 | 协议新增 `ClipboardSync.files` 与能力 `clipboard.files`（只进 `CURRENT`）。Windows 端读 `CF_HDROP`（`DragQueryFileW`），只接受普通文件、最多 8 个、合计 ≤8 MB；接收端把 base64 解码到 `%TEMP%\ScreenWall-Clipboard\<pid>-<seq>\` 后写 `DROPFILES` + `CF_HDROP`，在资源管理器里可直接粘贴；文件名做非法字符过滤与长度截断。旧版本对端不协商该能力即不发送 |
 | P2P 失败原因 | 打洞失败仍静默回退中转，但 `ControlInfo` 新增 `p2pNote`：超时、被拒绝、缺少打洞地址或凭据、套接字错误等具体原因显示在控制页连接信息下方，便于判断是网络还是对端问题 |
+| 移除服务器管理 | 删除「管理 → 服务器管理」入口、`ServerPage`、`panels.rs` sidecar 生命周期、`kaypanel.exe` 打包资源与 `third_party/kaypanel/` vendor、Go 构建脚本及 CI 中的 Go 步骤；客户端不再带 KayPanel，安装包不再需要 Go 工具链 |

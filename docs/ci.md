@@ -170,43 +170,14 @@ winget install rhysd.actionlint      # 若可用
 
 | 运行 | 结果 |
 | --- | --- |
-| 第一次（`4b7579b` 之前） | `rustfmt` 通过；`build-and-test` 与 `clippy` 因缺 kaypanel sidecar 在**编译期**失败（见第 5 节） |
+| 第一次（`4b7579b` 之前） | `rustfmt` 通过；`build-and-test` 与 `clippy` 在编译期失败 |
 | 第二次（`4b7579b`） | `rustfmt`、`clippy` 通过；`build-and-test` 仍在 `cargo test --workspace` 这一步失败（4 分钟，非超时），`bundle` 随之跳过 |
 
-第二次的失败原因还没定位：Actions 的运行日志要仓库权限才能下载，匿名访问返回 403。因此给测试步骤加了 `--no-fail-fast`，并在失败时把失败用例名和 panic 行写成 **check-run annotation**——那是公开可读的，用下面的命令即可取到，不需要令牌（见第 5.3 节）。
+第二次的失败原因还没定位：Actions 的运行日志要仓库权限才能下载，匿名访问返回 403。因此给测试步骤加了 `--no-fail-fast`，并在失败时把失败用例名和 panic 行写成 **check-run annotation**——那是公开可读的，用下面的命令即可取到，不需要令牌（见第 5 节）。
 
 ---
 
-## 5. 服务器管理 sidecar（kaypanel）与 CI
-
-服务器管理模块的 `kaypanel.exe` 是独立编译的 Go 二进制，**不在 cargo workspace 里**，但它的存在是编译客户端的前提：`crates/client/tauri.conf.json` 的 `bundle.resources` 引用了 `third_party\kaypanel\dist\kaypanel.exe`，而 **Tauri 的 build script 在编译期就会检查这个路径**。所以不只是 `bundle`，`cargo test` / `cargo clippy` 在全新 checkout 上也会因为这个文件缺失而失败（首次线上运行踩到的就是这个坑）。
-
-### 5.1 当前 CI 的实际行为
-
-`.github/workflows/ci.yml` 里 `build-and-test`、`clippy`、`bundle` 三个 job 都先 `actions/setup-go@v5`（固定 `1.23`，按 `go.sum` 缓存），再显式执行：
-
-```yaml
-      - name: Build kaypanel sidecar
-        shell: pwsh
-        run: cmd /c "scripts\build-kaypanel.bat"
-```
-
-然后才跑 cargo / 打包。`rustfmt` job 不编译，因此不需要 Go。workflow 级 `env` 把 `GOPROXY` 设成 `https://proxy.golang.org,direct`——脚本默认的 `goproxy.cn` 在国内快，但境外 runner 上官方代理更稳。失败是**阻塞**的（`build-kaypanel.bat` 返回 1），不会产出一个缺面板的安装包。
-
-### 5.2 本地检查与打包
-
-`scripts\ci.ps1` 在跑 clippy / test 之前检查 `third_party\kaypanel\dist\kaypanel.exe`，缺失时自动调用 `build-kaypanel.bat` 补建（需要 Go 1.23+）；已经存在就跳过。所以全新 clone 上一条命令仍能跑通，只是第一次要有 Go。
-
-只出安装包时：
-
-```powershell
-scripts\build-kaypanel.bat          # 需要 Go 1.23+，首次会联网拉模块
-scripts\tauri-build.bat build --bundles nsis
-```
-
-直接跑 `tauri-build.bat` 也可以：它会在 `dist\kaypanel.exe` 缺失时自动调用构建脚本。Go 不在 `PATH` 时用 `GO_BIN` 指定其 `bin` 目录；网络受限时设置 `GOPROXY`。
-
-### 5.3 测试失败时怎么不看日志也能定位
+## 5. 测试失败时怎么不看日志也能定位
 
 `cargo test --workspace` 失败时，步骤脚本会把每个 `test ... FAILED` 的用例名和最后十几行 `panicked at` / `error[...]` 拼成一条 `::error::` 注解。check-run annotation 走公开 API，不需要令牌：
 

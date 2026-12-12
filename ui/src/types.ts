@@ -73,7 +73,6 @@ export type PageKey =
   | "devices"
   | "audit"
   | "settings"
-  | "server"
   | "feedback"
   | "gamepad"
   | "control";

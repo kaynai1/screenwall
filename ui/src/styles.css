@@ -421,39 +421,6 @@ button:not(:disabled),
   display: none;
 }
 
-/* 服务器管理：内容区让给原生子 webview，页面本身只放加载/错误态。 */
-.server-page {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.server-page-state {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
-  color: var(--text-dim);
-  font-size: 13px;
-}
-
-.server-page-state.is-error {
-  color: var(--danger, #ef4444);
-  text-align: center;
-  max-width: 420px;
-}
-
-.server-page-state.is-error strong {
-  font-size: 14px;
-}
-
-.server-page-state.is-error p {
-  margin: 0;
-  line-height: 1.6;
-}
-
 .splash-screen {
   display: flex;
   flex-direction: column;

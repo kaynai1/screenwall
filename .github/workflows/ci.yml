@@ -70,18 +70,6 @@ jobs:
         with:
           workspaces: "."
 
-      # tauri.conf.json 把 kaypanel 当 bundle.resources；Tauri 的 build script
-      # 在编译期就会检查这个路径，所以即使只跑 test 也必须先有 sidecar。
-      - name: Setup Go (kaypanel sidecar)
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.23"
-          cache-dependency-path: third_party/kaypanel/go.sum
-
-      - name: Build kaypanel sidecar
-        shell: pwsh
-        run: cmd /c "scripts\build-kaypanel.bat"
-
       # --no-fail-fast：一个测试二进制失败后仍跑完其余 crate，红一次就能看到全部失败。
       # 运行日志要用令牌才能下载，而 check-run annotation 是公开可读的；失败时把
       # 失败用例名和 panic 行塞进 annotation，这样没有账号也能从 API 定位问题
@@ -149,16 +137,6 @@ jobs:
           workspaces: "."
           key: clippy
 
-      - name: Setup Go (kaypanel sidecar)
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.23"
-          cache-dependency-path: third_party/kaypanel/go.sum
-
-      - name: Build kaypanel sidecar
-        shell: pwsh
-        run: cmd /c "scripts\build-kaypanel.bat"
-
       - name: cargo clippy --workspace --all-targets
         shell: pwsh
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -194,18 +172,6 @@ jobs:
         working-directory: ui
         shell: pwsh
         run: npm ci
-
-      # The bundle embeds the kaypanel sidecar (server management panel).
-      # scripts\tauri-build.bat builds it on demand, so Go must be present.
-      - name: Setup Go (kaypanel sidecar)
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.23"
-          cache-dependency-path: third_party/kaypanel/go.sum
-
-      - name: Build kaypanel sidecar
-        shell: pwsh
-        run: cmd /c "scripts\build-kaypanel.bat"
 
       # windows-latest normally ships NSIS; install explicitly so the step does
       # not depend on the runner image contents.

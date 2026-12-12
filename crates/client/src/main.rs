@@ -7,7 +7,6 @@ mod firewall;
 mod group;
 mod logging;
 mod p2p;
-mod panels;
 mod quality;
 mod record;
 mod tray;
@@ -4958,8 +4957,8 @@ fn now_ms() -> i64 {
 
 /// 把窗口四角切成 Windows 11 的圆角（`DWMWA_WINDOW_CORNER_PREFERENCE`）。
 ///
-/// `decorations: false` 的无边框窗口默认是直角；KayPanel 是圆角，我们
-/// 也切成圆角保持一致。`hwnd` 是主窗口的原生句柄（isize）。
+/// `decorations: false` 的无边框窗口默认是直角；切成圆角与界面卡片的
+/// 视觉保持一致。`hwnd` 是主窗口的原生句柄（isize）。
 /// 只在 Windows 上有效，非 Windows 直接忽略。
 #[cfg(windows)]
 fn apply_round_corners(hwnd: isize) {
@@ -6994,8 +6993,6 @@ fn main() {
     });
 
     let initial = shared.clone();
-    let panels = Arc::new(panels::Hub::default());
-    let panel_state = panels.clone();
     tauri::Builder::default()
         // 单实例：第二次启动（点链接唤起）把命令行转发给已有窗口，自己退出。
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
@@ -7007,11 +7004,10 @@ fn main() {
             }
         }))
         .manage(shared)
-        .manage(panels)
         .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_zoom(ui_zoom);
-                // Windows 11 把窗口四角切成圆角，和 KayPanel 的视觉对齐。
+                // Windows 11 把窗口四角切成圆角，与界面卡片保持一致。
                 // decorations:false 的窗口默认是直角，需要显式开 DWM 圆角。
                 if let Ok(hwnd) = window.hwnd() {
                     apply_round_corners(hwnd.0 as isize);
@@ -7156,19 +7152,9 @@ fn main() {
             direct::resolve_peer_id,
             set_ca_path,
             firewall::get_direct_firewall_state,
-            firewall::allow_direct_firewall,
-            panels::get_panel_status,
-            panels::prewarm_panel,
-            panels::show_server_panel,
-            panels::hide_server_panel,
-            panels::resize_server_panel
+            firewall::allow_direct_firewall
         ])
         .build(tauri::generate_context!())
         .expect("ScreenWall 启动失败")
-        .run(move |app, event| {
-            // 应用真正退出时收拾面板子进程；主窗口「关闭到托盘」不会走到这里。
-            if let tauri::RunEvent::Exit = event {
-                panels::shutdown(app, &panel_state);
-            }
-        });
+        .run(|_app, _event| {});
 }

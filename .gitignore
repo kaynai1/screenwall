@@ -17,10 +17,7 @@
 /.claude
 /.vscode
 
-# 构建产物（Go sidecar 由 scripts/build-kaypanel.bat 重建）
-/third_party/kaypanel/dist
-
-# 偶尔被复制到仓库根目录的独立 exe（客户端 / sidecar / 卸载器）
+# 偶尔被复制到仓库根目录的独立 exe（客户端 / 卸载器）
 /*.exe
 
 # 自托管更新产物（scripts/publish-update.ps1 复制安装包到这里）

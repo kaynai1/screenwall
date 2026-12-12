@@ -1,6 +1,6 @@
 # ScreenWall
 
-自用的多机屏幕墙远程控制软件：一屏看全、点开即控、群控同步、拖拽传文件、远程开机；同一窗口内还内置服务器管理面板（通过 SSH 管理 Linux 主机）。
+自用的多机屏幕墙远程控制软件：一屏看全、点开即控、群控同步、拖拽传文件、远程开机。
 
 技术栈：Rust + Tauri 2 + React。默认形态是**局域网点对点**——两台机器直接互连，不需要账号，也不需要任何服务器；跨网段时才需要可选的账号 + 自建中转服务器。
 
@@ -19,7 +19,6 @@
 - [局域网直连](docs/direct.md) — 同网段不经过服务器直接控制、配对码与安全边界
 - [连接码连接](docs/quick-connect.md) — 9 位 ID + 密码、不用账号的跨网连接与安全边界
 - [局域网自动发现](docs/lan-discovery.md) — UDP 广播扫描同网段开启了直连的设备
-- [服务器管理](docs/server-panel.md) — 内嵌 KayPanel：sidecar + 子 webview 的架构、构建与排障
 - [更新与分发](docs/update.md) — 用户在哪里检查更新、你自己在哪里发新版（GitHub / 自建服务器两条路线）
 - [网页端 / 手机端](docs/web.md) — 纯浏览器控制与安卓 PWA：构建、部署、触摸手势与能力边界
 
@@ -90,9 +89,7 @@ M6 已落地：协议能力协商（`hello` / `welcome` 的可选 `caps`，15 �
 
 局域网直连已落地：同网段的两台机器可以完全不经过账号服务器直接控制。被控端在设置里打开开关后监听 `47900`，界面显示 6 位配对码（10 分钟有效，到期自动换新码，配对成功也立刻换码）；主控端在设备页点「直连」填地址和配对码即可。配对成功后保存长期令牌与证书指纹，之后免配对码、并靠指纹固定防冒充；设置页能看到「已授权 N 台设备」并一键清除。认证失败按来源 IP 限流（60 秒内 5 次后指数退避，封顶 30 秒，超限连 TLS 握手都不做）。协议、能力协商、授权、文件、音频、剪贴板全部复用中转那套代码——被控端本地放一个「服务器桩」把 tunnel 帧直接交给 `session_task`。真机实测 1920×1080 / 30 FPS / 37 Mbps / 零丢帧。详见 [局域网直连](docs/direct.md)。
 
-服务器管理已落地：侧边栏「管理 → 服务器管理」打开的不是另一个应用，也不是浏览器标签，而是**嵌在同一个主窗口内容区里的 KayPanel 面板**。KayPanel（上游 v0.14.1，MIT 许可）的源码 vendor 在 `third_party/kaypanel/`，构建成 `kaypanel.exe` 后随安装包分发；Rust 侧在首次进入页面时拉起这个 sidecar，读取它写在 stdout 的一行握手 JSON（回环随机端口 + 一次性登录令牌 + PID），再用 Tauri 子 webview 把面板铺在内容区。切到别的页面只隐藏、不销毁，主程序退出时子进程读到 stdin EOF 自行结束。面板通过 SSH 管理 **Linux** 主机（目标机器无需安装 Agent），提供系统监控、Docker / Compose、文件管理、Web 终端、告警推送、AI 运维助手、多节点与审计日志；**不能管理 Windows 主机**，首次使用需要在面板里「添加节点」。来源、改动与构建方式见 [服务器管理](docs/server-panel.md)。
-
-`Ctrl+Alt+Del` 已接入：Agent 优先调用 `sas.dll!SendSAS`，被控端不是服务/SYSTEM 且系统策略不允许时降级为普通按键并明确提示（见 [协议 6.5](docs/protocol.md)）。仍未做：商业代码签名（没有证书，安装时 SmartScreen 会提示；自签名方案见 [签名文档](docs/signing.md)）、H.264 / 硬件编码（现在只有 MJPEG）、IPv6 与 UDP 打洞、文件剪贴板（复制粘贴文件）、屏幕墙文件拖拽分发（拖拽只在文件页）。**已完成**：局域网自动发现（被控端 UDP 47901 应答，主控端在「直连」弹窗里一键扫描同网段设备）、图片剪贴板（PNG 双向同步，文本优先）、自定义 CA（设置里填 PEM/DER 或证书目录，配置后只信任该 CA；见 [局域网自动发现](docs/lan-discovery.md)）。**防火墙已自动配置**：安装包是 `perMachine` 模式，NSIS 钩子在安装/卸载时维护 `ScreenWall Direct` 入站规则（只放行 `screenwall-client.exe`）；规则被删或从旧 `currentUser` 版本升级时，设置页会提示并提供一次 UAC 的修复按钮。连不上时的排查顺序见 [局域网直连](docs/direct.md) 的「连不上怎么查」。进度与验收口径见 [交付计划](docs/DELIVERY.md)。
+`Ctrl+Alt+Del` 已接入：Agent 优先调用 `sas.dll!SendSAS`，被控端不是服务/SYSTEM 且系统策略不允许时降级为普通按键并明确提示（见 [协议 6.5](docs/protocol.md)）。仍未做：商业代码签名（没有证书，安装时 SmartScreen 会提示；自签名方案见 [签名文档](docs/signing.md)）、H.264 / 硬件编码（现在只有 MJPEG）、IPv6、屏幕墙文件拖拽分发（拖拽只在文件页）。**已完成**：局域网自动发现（被控端 UDP 47901 应答，主控端在「直连」弹窗里一键扫描同网段设备）、图片剪贴板（PNG 双向同步，文本优先）、文件剪贴板（最多 8 个、合计 8 MB 的小文件双向同步）、自定义 CA（设置里填 PEM/DER 或证书目录，配置后只信任该 CA；见 [局域网自动发现](docs/lan-discovery.md)）。**防火墙已自动配置**：安装包是 `perMachine` 模式，NSIS 钩子在安装/卸载时维护 `ScreenWall Direct` 入站规则（只放行 `screenwall-client.exe`）；规则被删或从旧 `currentUser` 版本升级时，设置页会提示并提供一次 UAC 的修复按钮。连不上时的排查顺序见 [局域网直连](docs/direct.md) 的「连不上怎么查」。进度与验收口径见 [交付计划](docs/DELIVERY.md)。
 
 ## 打包
 
@@ -102,16 +99,6 @@ scripts\tauri-build.bat build --bundles nsis
 ```
 
 产物在 `target\release\bundle\nsis\ScreenWall_<版本>_x64-setup.exe`（`<版本>` 取自 `Cargo.toml`；按机器安装到 `Program Files\ScreenWall`，需要管理员；安装器会自动添加局域网直连的防火墙规则）。这个脚本会先进 MSVC 环境，避免 Git Bash 的 `link.exe` 遮蔽链接器。
-
-安装包里还包含服务器管理 sidecar `kaypanel.exe`，因此打包机需要 **Go 1.23+**。`scripts\tauri-build.bat` 发现 `third_party\kaypanel\dist\kaypanel.exe` 不存在时会自动调用 `scripts\build-kaypanel.bat`；也可以先手动构建：
-
-```powershell
-scripts\build-kaypanel.bat
-```
-
-> 注意：Tauri 的 build script 会在**编译期**检查 `bundle.resources`，所以任何会编译客户端的命令（`cargo test`、`cargo clippy`、`cargo build`）都要求 sidecar 已存在，不只是打包。新克隆的仓库先跑一次 `scripts\build-kaypanel.bat`（CI 也是这么做的）。
-
-首次构建会联网拉取 Go 模块（脚本在未设置 `GOPROXY` 时默认使用 `https://goproxy.cn,direct`）；Go 不在 `PATH` 时可用 `GO_BIN` 指定其 `bin` 目录。KayPanel 是第三方开源组件（MIT），来源与本地改动见 `third_party\kaypanel\THIRD-PARTY-NOTICE.md`。
 
 本地一键检查（fmt / clippy / test / 前端 tsc + build，与 CI 等价）：
 
