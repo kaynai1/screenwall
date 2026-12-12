@@ -1202,6 +1202,7 @@ where
         request: request_id,
         client_token,
         link,
+        p2p_note: None,
     };
 
     let app = app.clone();

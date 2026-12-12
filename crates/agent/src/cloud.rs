@@ -14,12 +14,12 @@ use screenwall_proto::cloud::{
 };
 use screenwall_proto::{
     codes, encode_frame, ActualAudio, ActualVideo, AudioCodec, AudioStats, AudioSubOk,
-    AudioVolumeOk, Capabilities, ClipboardSync, DisplayList, ErrorMsg, FileAccept, FileCancel,
-    FileChunk, FileComplete, FileDone, FileGet, FileItem, FileListOk, FileOffer, FileProgress,
-    FrameCodec, FrameHeader, FrameType, InputStatus, Limits, Message, PeerInfo, Pong, PowerOk,
-    PadRumble, SasMethod, ScreenInfo, SecureAttentionOk, Stats, Status, SubInfo, VideoBitrate,
-    VideoCodec, VideoSub, VideoSubOk, Welcome, WolOk, CLIPBOARD_IMAGE, DISPLAY_ALL,
-    FILE_WINDOW_BYTES, INPUT_RUMBLE, INPUT_UIPI, PROTO_VERSION,
+    AudioVolumeOk, Capabilities, ClipboardFile, ClipboardSync, DisplayList, ErrorMsg, FileAccept,
+    FileCancel, FileChunk, FileComplete, FileDone, FileGet, FileItem, FileListOk, FileOffer,
+    FileProgress, FrameCodec, FrameHeader, FrameType, InputStatus, Limits, Message, PadRumble,
+    PeerInfo, Pong, PowerOk, SasMethod, ScreenInfo, SecureAttentionOk, Stats, Status, SubInfo,
+    VideoBitrate, VideoCodec, VideoSub, VideoSubOk, Welcome, WolOk, CLIPBOARD_FILES,
+    CLIPBOARD_IMAGE, DISPLAY_ALL, FILE_WINDOW_BYTES, INPUT_RUMBLE, INPUT_UIPI, PROTO_VERSION,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -512,13 +512,15 @@ pub(crate) fn dispatch(data: &[u8], sessions: &Sessions) {
 
 /// 把本机剪贴板的一次变化发给主控端；发送失败返回 false（调用方退出会话）。
 ///
-/// `allow_image` 表示对端声明了 `clipboard.image`。没有声明时即使本机复制的是
-/// 纯图片也不发——老主控端只认文本，发了它也会当成空文本丢掉，白白占带宽。
+/// `allow_image` / `allow_files` 表示对端声明了 `clipboard.image` /
+/// `clipboard.files`。没有声明时即使本机复制的是图片或文件也不发——老主控端
+/// 只认文本，发了它也会当成空文本丢掉，白白占带宽。
 fn dispatch_clipboard(
     session: &u32,
     out: &mpsc::UnboundedSender<WsMessage>,
     clip_seq: &mut u32,
     allow_image: bool,
+    allow_files: bool,
 ) -> bool {
     use crate::clipboard::Clip;
     let message = match clipboard::poll(clip_seq) {
@@ -526,16 +528,30 @@ fn dispatch_clipboard(
         Some(Clip::Image(png)) if allow_image => {
             ClipboardSync::image(base64::engine::general_purpose::STANDARD.encode(&png))
         }
-        // 对端不认图片：跳过这一轮，等下一次变化。
-        Some(Clip::Image(_)) => return true,
+        Some(Clip::Files(files)) if allow_files => ClipboardSync::files(files_to_sync(&files)),
+        // 对端不认图片/文件：跳过这一轮，等下一次变化。
+        Some(Clip::Image(_)) | Some(Clip::Files(_)) => return true,
         None => return true,
     };
     send_message(session, out, &Message::Clipboard(message))
 }
 
+/// 把本地文件转成协议里的 base64 文件列表（只保留文件名）。
+pub(crate) fn files_to_sync(files: &[crate::clipboard::ClipFile]) -> Vec<ClipboardFile> {
+    use base64::Engine as _;
+    files
+        .iter()
+        .map(|file| ClipboardFile {
+            name: file.name.clone(),
+            data: base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+        })
+        .collect()
+}
+
 /// 把对端发来的剪贴板内容写到本机剪贴板。
 ///
 /// 优先按图片处理；图片解码或写入失败时退回文本，避免整条消息白收。
+/// 文件剪贴板最后处理：解码后写进临时目录，再把路径放回剪贴板。
 pub fn apply_clipboard(sync: &ClipboardSync) {
     if let Some(image) = sync.image.as_deref() {
         match base64::engine::general_purpose::STANDARD.decode(image) {
@@ -547,6 +563,26 @@ pub fn apply_clipboard(sync: &ClipboardSync) {
             }
             Err(error) => tracing::debug!("剪贴板图片 base64 解码失败: {error}"),
         }
+    }
+    if let Some(files) = sync.files.as_deref() {
+        use base64::Engine as _;
+        let mut decoded = Vec::with_capacity(files.len());
+        for file in files {
+            match base64::engine::general_purpose::STANDARD.decode(&file.data) {
+                Ok(bytes) => decoded.push(crate::clipboard::ClipFile {
+                    name: file.name.clone(),
+                    bytes,
+                }),
+                Err(error) => {
+                    tracing::debug!("剪贴板文件 base64 解码失败: {error}");
+                    return;
+                }
+            }
+        }
+        if clipboard::write_files(&decoded) {
+            return;
+        }
+        tracing::debug!("剪贴板文件写入失败");
     }
     if !sync.text.is_empty() {
         clipboard::write_text(&sync.text);
@@ -712,6 +748,7 @@ async fn session_task(
                         &out,
                         &mut clip_seq,
                         agreed.contains(CLIPBOARD_IMAGE),
+                        agreed.contains(CLIPBOARD_FILES),
                     ) {
                         break;
                     }

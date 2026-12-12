@@ -669,12 +669,13 @@ pub struct FileCancel {
 
 /// 剪贴板同步：两端各自监听本机变化后发给对端。
 ///
-/// `text` 与 `image` 二选一，同一条消息里不会同时有两个：调用方在本地
-/// 按「有文本优先发文本、否则发图片」决定发哪个（Excel/Word 复制时会同时
-/// 放位图，优先发图片会让用户复制到的表格变成一张图）。
+/// `text`、`image`、`files` 三选一：调用方在本地按「有文本优先发文本、
+/// 否则发图片、否则发文件」决定发哪个（Excel/Word 复制时会同时放位图，
+/// 优先发图片会让用户复制到的表格变成一张图）。
 ///
 /// `image` 是 PNG 编码后的字节再做 base64，老版本收到后不认识这个字段会
-/// 直接忽略，所以向后兼容。
+/// 直接忽略，所以向后兼容。`files` 同理：只有双方都声明了
+/// `clipboard.files` 才会发送。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClipboardSync {
     #[serde(default)]
@@ -682,6 +683,18 @@ pub struct ClipboardSync {
     /// base64(PNG)。没有图片时为 `None`，不写进 JSON。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// 小文件剪贴板。没有文件时为 `None`，不写进 JSON。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<ClipboardFile>>,
+}
+
+/// 剪贴板里的一个文件；`data` 是原始字节的 base64。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFile {
+    /// 只保留文件名，接收端不会按它创建目录。
+    pub name: String,
+    /// base64(原始字节)。
+    pub data: String,
 }
 
 impl ClipboardSync {
@@ -690,6 +703,7 @@ impl ClipboardSync {
         Self {
             text: text.into(),
             image: None,
+            files: None,
         }
     }
 
@@ -698,6 +712,16 @@ impl ClipboardSync {
         Self {
             text: String::new(),
             image: Some(image.into()),
+            files: None,
+        }
+    }
+
+    /// 文件剪贴板；接收端会写进临时目录并把路径放回剪贴板。
+    pub fn files(files: Vec<ClipboardFile>) -> Self {
+        Self {
+            text: String::new(),
+            image: None,
+            files: Some(files),
         }
     }
 }
@@ -1214,6 +1238,25 @@ mod tests {
     fn clipboard_accepts_old_shape_without_image() {
         // 老版本只发 `{"text":"..."}`，新版本必须还能解析。
         let text = r#"{"t":"clipboard","text":"hello"}"#;
+        let parsed = Message::parse(text).expect("老格式应该能解析");
+        assert_eq!(parsed, Message::Clipboard(ClipboardSync::text("hello")));
+    }
+
+    #[test]
+    fn clipboard_files_roundtrip() {
+        let msg = Message::Clipboard(ClipboardSync::files(vec![ClipboardFile {
+            name: "报表.xlsx".into(),
+            data: "AAEC".into(),
+        }]));
+        let text = msg.to_json();
+        assert!(text.contains("\"files\":["), "{text}");
+        assert_eq!(Message::parse(&text).unwrap(), msg);
+    }
+
+    #[test]
+    fn clipboard_files_are_optional_for_old_peers() {
+        // 没有 files 字段的报文仍然解析成文本剪贴板。
+        let text = r#"{"t":"clipboard","text":"hello","image":null}"#;
         let parsed = Message::parse(text).expect("老格式应该能解析");
         assert_eq!(parsed, Message::Clipboard(ClipboardSync::text("hello")));
     }

@@ -483,6 +483,8 @@ export default function ControlPage({
   const [linkMode, setLinkMode] = useState<"relay" | "direct" | "p2p">(
     direct ? "direct" : "relay",
   );
+  // P2P 没打通、回退中转时的原因；直连/P2P 会话为 null。
+  const [p2pNote, setP2pNote] = useState<string | null>(null);
   // 直连设备的合成 ID 不在设备列表里，用占位对象补齐页面需要的字段。
   // 占位对象只在本页使用，绝不写回 devices 列表。
   const placeholderDevice = useMemo(
@@ -1667,6 +1669,7 @@ export default function ControlPage({
         .then((info) => {
           // 后端可能已经升级成 P2P 直连（两端打洞成功时不走服务器）。
           if (info?.link === "p2p") setLinkMode("p2p");
+          setP2pNote(info?.link === "relay" ? info.p2pNote ?? null : null);
           onSessionReady();
         })
         .catch((error) => {
@@ -1693,6 +1696,7 @@ export default function ControlPage({
             clientToken = active.clientToken;
             controlTokenRef.current = clientToken;
             if (active.link) setLinkMode(active.link);
+            setP2pNote(active.link === "relay" ? active.p2pNote ?? null : null);
             // 直连的 welcome 在建会话时就到了，事件早于本页订阅：
             // 从会话信息里补一次能力交集，避免能力永远未知。
             if (active.caps) {
@@ -3624,6 +3628,11 @@ export default function ControlPage({
                 <dd>{deviceInfo ? `${deviceInfo.mem.toFixed(0)}%` : "—"}</dd>
               </div>
             </dl>
+            {linkMode === "relay" && p2pNote && (
+              <p className="ctrl-section-hint">
+                P2P 打洞未成功，已回退服务器中转：{p2pNote}
+              </p>
+            )}
           </section>
 
           <section className="ctrl-section">
@@ -3773,6 +3782,9 @@ export default function ControlPage({
                 label="剪贴板同步"
               />
             </div>
+            <p className="ctrl-section-hint">
+              剪贴板同步文本、图片和小文件：一次最多 8 个文件、合计 8 MB，接收端会写到本机临时目录。
+            </p>
             {uipiBlocked && (
               <p className="ctrl-section-hint">
                 被控端有提权窗口，键鼠输入被系统拦截；需要以管理员身份运行被控端（或安装为服务）。

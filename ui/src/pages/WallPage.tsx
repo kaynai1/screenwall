@@ -5,6 +5,7 @@ import {
   useState,
   type DragEvent,
   type KeyboardEvent,
+  type MouseEvent,
 } from "react";
 import {
   AlertCircle,
@@ -22,10 +23,19 @@ import {
   Monitor,
   MonitorPlay,
   MonitorSmartphone,
+  MoreHorizontal,
+  Network,
+  PencilLine,
+  Pin,
+  PinOff,
   Plus,
+  Power,
   RefreshCw,
   Search,
   SearchX,
+  ShieldAlert,
+  Tag,
+  Trash2,
   UploadCloud,
   X,
 } from "lucide-react";
@@ -35,11 +45,13 @@ import { EmptyState, Modal, Progress, Segmented } from "../components/ui";
 import {
   cancelFileTransfer,
   createConnectLink,
+  deleteDevice,
   getConnectCode,
   getControlInfo,
   getDirectState,
   isTauri,
   offerFiles,
+  renameDevice,
   rotateConnectCode,
   setWallPreview,
   startControl,
@@ -50,6 +62,8 @@ import {
   subscribeWallMetrics,
   subscribeWallState,
   uploadChunk,
+  wakeOnLan,
+  wakeViaDevice,
   type ConnectCodeView,
   type ConnectLinkView,
   type FileTransferEvent,
@@ -237,6 +251,112 @@ function activateCard(event: KeyboardEvent<HTMLElement>, action: () => void) {
   action();
 }
 
+/* --------------------------------------------------- 卡片拖拽排序的本地存储 */
+
+const WALL_ORDER_KEY = "screenwall.client.wall-order";
+/** 和文件拖拽区分开：内部排序拖拽用自定义 MIME，不会带 Files。 */
+const ORDER_MIME = "application/x-screenwall-device";
+
+function readWallOrder(): string[] {
+  try {
+    const raw = window.localStorage.getItem(WALL_ORDER_KEY);
+    const value: unknown = raw ? JSON.parse(raw) : [];
+    return Array.isArray(value)
+      ? value.filter((id): id is string => typeof id === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveWallOrder(ids: string[]) {
+  try {
+    window.localStorage.setItem(WALL_ORDER_KEY, JSON.stringify(ids));
+  } catch {
+    // 隐私模式或存储被禁用时静默跳过：排序只在本次会话内生效。
+  }
+}
+
+const WALL_PINNED_KEY = "screenwall.client.wall-pinned";
+const WALL_GROUPS_KEY = "screenwall.client.wall-groups";
+
+/** 读一个「设备 ID 数组」并过滤掉非法项。 */
+function readIdList(key: string): string[] {
+  try {
+    const raw = window.localStorage.getItem(key);
+    const value: unknown = raw ? JSON.parse(raw) : [];
+    return Array.isArray(value)
+      ? value.filter((id): id is string => typeof id === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveIdList(key: string, ids: string[]) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(ids));
+  } catch {
+    // 与排序一样：存储不可用时只在本次会话内生效。
+  }
+}
+
+/** 设备 ID -> 分组名（本地保存，不上服务器）。 */
+function readWallGroups(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(WALL_GROUPS_KEY);
+    const value: unknown = raw ? JSON.parse(raw) : {};
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    const groups: Record<string, string> = {};
+    for (const [id, name] of Object.entries(value)) {
+      if (typeof name === "string" && name.trim()) groups[id] = name.trim();
+    }
+    return groups;
+  } catch {
+    return {};
+  }
+}
+
+function saveWallGroups(groups: Record<string, string>) {
+  try {
+    window.localStorage.setItem(WALL_GROUPS_KEY, JSON.stringify(groups));
+  } catch {
+    // 同上。
+  }
+}
+
+/** 设备上报的 IP 是 A.B.C.D，就猜 A.B.C.255 作为定向广播地址。 */
+function suggestBroadcast(ip: string | null | undefined): string {
+  if (!ip) return "255.255.255.255";
+  const parts = ip.split(".");
+  if (parts.length !== 4) return "255.255.255.255";
+  return `${parts[0]}.${parts[1]}.${parts[2]}.255`;
+}
+
+/** 两个 IPv4 是否在同一个 /24 网段，且都是内网地址。 */
+function sameLanSegment(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  const left = a.split(".");
+  const right = b.split(".");
+  if (left.length !== 4 || right.length !== 4) return false;
+  const isPrivate = (parts: string[]) => {
+    const first = Number(parts[0]);
+    const second = Number(parts[1]);
+    return (
+      first === 10 ||
+      (first === 192 && second === 168) ||
+      (first === 172 && second >= 16 && second <= 31)
+    );
+  };
+  return (
+    isPrivate(left) &&
+    isPrivate(right) &&
+    left[0] === right[0] &&
+    left[1] === right[1] &&
+    left[2] === right[2]
+  );
+}
+
 function Metric({ label, value }: { label: string; value: number | null }) {
   const tone = value === null ? "ok" : usageTone(value);
 
@@ -413,6 +533,78 @@ export default function WallPage(props: WallPageProps) {
     Record<string, { cpu: number; mem: number }>
   >({});
 
+  /* --------------------------------------------------- 设备管理（⋯ 菜单） */
+
+  // 弹出菜单属于哪台设备；位置用 fixed 定位，避免被卡片的 overflow 裁掉。
+  const [menuId, setMenuId] = useState<string | null>(null);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(
+    null,
+  );
+  const [renameTarget, setRenameTarget] = useState<DeviceView | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<DeviceView | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  // 批量删除：选中多台后一次确认、逐台删除。
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const [batchDeleting, setBatchDeleting] = useState(false);
+  // 手动拖拽排序（卡片视图）与本地保存的顺序。
+  const [manualOrder, setManualOrder] = useState<string[]>(() => readWallOrder());
+  const [sortDragId, setSortDragId] = useState<string | null>(null);
+  const [sortOverId, setSortOverId] = useState<string | null>(null);
+  // 置顶设备与分组标签都只存在本机，不占服务器字段。
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() =>
+    readIdList(WALL_PINNED_KEY),
+  );
+  const [groups, setGroups] = useState<Record<string, string>>(() =>
+    readWallGroups(),
+  );
+  const [groupFilter, setGroupFilter] = useState("all");
+  const [groupTarget, setGroupTarget] = useState<DeviceView | null>(null);
+  const [groupDraft, setGroupDraft] = useState("");
+  // 离线设备的远程开机（复用设备页那套 WOL）。
+  const [wakeTarget, setWakeTarget] = useState<DeviceView | null>(null);
+  const [wakeMac, setWakeMac] = useState("");
+  const [wakeBroadcast, setWakeBroadcast] = useState("255.255.255.255");
+  const [wakeHelper, setWakeHelper] = useState("");
+  const [wakeBusy, setWakeBusy] = useState(false);
+  // 本机局域网地址：用 IP 前缀判断对方是否和本机同网段。
+  const [localAddresses, setLocalAddresses] = useState<string[]>([]);
+
+  // 点空白、按 Esc、滚动或改窗口大小都关掉菜单。
+  useEffect(() => {
+    if (!menuId) return;
+    const close = () => {
+      setMenuId(null);
+      setMenuPos(null);
+    };
+    const onPointerDown = (event: globalThis.MouseEvent) => {
+      const target = event.target;
+      // 点菜单本身或触发按钮时不关：交给各自的 onClick 处理，避免菜单
+      // 在 mousedown 阶段被卸载导致 click 丢失。
+      if (
+        target instanceof Element &&
+        target.closest("[data-wall-menu], [data-wall-menu-toggle]")
+      ) {
+        return;
+      }
+      close();
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") close();
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [menuId]);
+
   /* ------------------------------------------------- 本机连接码 / 连接链接 */
 
   // 被控端把本机连接码直接放在工作台顶部，不用再进设置里找。
@@ -442,13 +634,15 @@ export default function WallPage(props: WallPageProps) {
   // 隐藏时（切到别的页面）停掉轮询：页面还保活在 DOM 里，但 display:none
   // 不会让 setInterval 变慢，几个隐藏页轮询和当前页点击抢同一条 invoke。
   useEffect(() => {
-    if (!account.local) return;
     if (!active) return;
     let alive = true;
     const load = () => {
       getDirectState()
         .then((value) => {
-          if (alive) setDirect(value);
+          if (!alive) return;
+          setDirect(value);
+          // 账号模式下不显示直连面板，但要用地址判断「同网段」。
+          setLocalAddresses(value.addresses ?? []);
         })
         .catch(() => {});
     };
@@ -458,7 +652,7 @@ export default function WallPage(props: WallPageProps) {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [account.local, active]);
+  }, [active]);
 
   async function rotateCode() {
     if (connectBusy) return;
@@ -989,6 +1183,7 @@ export default function WallPage(props: WallPageProps) {
     // 落在卡片以外：清掉高亮，不做任何传输。
     event.preventDefault();
     resetDragState();
+    resetSortDrag();
   }
 
   function handleCardDragEnter(device: DeviceView, event: DragEvent<HTMLElement>) {
@@ -1000,7 +1195,14 @@ export default function WallPage(props: WallPageProps) {
   }
 
   function handleCardDragOver(device: DeviceView, event: DragEvent<HTMLElement>) {
-    if (!hasFilePayload(event)) return;
+    if (!hasFilePayload(event)) {
+      // 卡片之间拖拽排序：同样需要 preventDefault 才允许 drop。
+      if (!sortDragId) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+      if (sortOverId !== device.id) setSortOverId(device.id);
+      return;
+    }
     event.preventDefault();
     if (event.dataTransfer) {
       // 离线/不可控设备显示禁止光标，松手也不会发出去。
@@ -1022,6 +1224,13 @@ export default function WallPage(props: WallPageProps) {
     event.preventDefault();
     // 停止冒泡：页面级的 onDrop 只处理「落在空白处」，不应该再跑一遍。
     event.stopPropagation();
+    const sortSource =
+      event.dataTransfer?.getData(ORDER_MIME) || sortDragId || "";
+    if (sortSource) {
+      reorderDevices(sortSource, device.id);
+      resetSortDrag();
+      return;
+    }
     const files = Array.from(event.dataTransfer?.files ?? []);
     resetDragState();
     if (files.length === 0) {
@@ -1163,11 +1372,51 @@ export default function WallPage(props: WallPageProps) {
     [devices, account.deviceId],
   );
 
+  // 排序优先级：置顶 > 在线 > 手拖顺序；新设备排在最后。
+  const orderedDevices = useMemo(() => {
+    const pinnedRank = new Map(pinnedIds.map((id, index) => [id, index]));
+    const manualRank = new Map(manualOrder.map((id, index) => [id, index]));
+    return [...remoteDevices].sort((a, b) => {
+      const ap = pinnedRank.get(a.id);
+      const bp = pinnedRank.get(b.id);
+      if (ap !== undefined || bp !== undefined) {
+        if (ap === undefined) return 1;
+        if (bp === undefined) return -1;
+        return ap - bp;
+      }
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      const am = manualRank.get(a.id);
+      const bm = manualRank.get(b.id);
+      if (am !== undefined || bm !== undefined) {
+        if (am === undefined) return 1;
+        if (bm === undefined) return -1;
+        return am - bm;
+      }
+      return 0;
+    });
+  }, [remoteDevices, manualOrder, pinnedIds]);
+
+  const groupNames = useMemo(
+    () =>
+      Array.from(new Set(Object.values(groups))).sort((a, b) =>
+        a.localeCompare(b, "zh-CN"),
+      ),
+    [groups],
+  );
+
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase();
-    return remoteDevices.filter((device) => {
+    return orderedDevices.filter((device) => {
       if (filter === "online" && !device.online) return false;
       if (filter === "offline" && device.online) return false;
+      if (groupFilter === "none" && groups[device.id]) return false;
+      if (
+        groupFilter !== "all" &&
+        groupFilter !== "none" &&
+        groups[device.id] !== groupFilter
+      ) {
+        return false;
+      }
       if (!keyword) return true;
       return [
         device.name,
@@ -1177,7 +1426,7 @@ export default function WallPage(props: WallPageProps) {
         device.ip ?? "",
       ].some((field) => field.toLowerCase().includes(keyword));
     });
-  }, [remoteDevices, filter, query]);
+  }, [orderedDevices, filter, query, groupFilter, groups]);
 
   const filterOptions: { value: WallFilter; label: string; count: number }[] = [
     { value: "all", label: "全部", count: remoteDevices.length },
@@ -1200,6 +1449,280 @@ export default function WallPage(props: WallPageProps) {
   function clearFilters() {
     setQuery("");
     setFilter("all");
+  }
+
+  /* --------------------------------------------------- 设备管理（⋯ 菜单） */
+
+  // 设备目录属于账号：局域网直连模式和连接码会话里没有可管理的目录。
+  const canManage = !account.local && !account.quick;
+  const menuDevice = menuId
+    ? devices.find((device) => device.id === menuId)
+    : undefined;
+  // 本机不在屏幕墙里，这里再排一次以防选择状态残留。
+  const batchTargets = devices.filter(
+    (device) =>
+      selectedIds.includes(device.id) && device.id !== account.deviceId,
+  );
+  // 异地唤醒只能请同账号里在线的设备代发。
+  const wakeHelpers = useMemo(
+    () =>
+      devices.filter(
+        (device) =>
+          device.online &&
+          device.controllable &&
+          device.id !== account.deviceId &&
+          device.id !== wakeTarget?.id,
+      ),
+    [devices, account.deviceId, wakeTarget],
+  );
+
+  function closeMenu() {
+    setMenuId(null);
+    setMenuPos(null);
+  }
+
+  function toggleMenu(
+    event: MouseEvent<HTMLButtonElement>,
+    device: DeviceView,
+  ) {
+    event.stopPropagation();
+    if (menuId === device.id) {
+      closeMenu();
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    const width = 172;
+    // 修改备注 / 设置分组 / 置顶 三项目；离线多一项远程开机，本机少一项删除。
+    const items =
+      3 + (device.online ? 0 : 1) + (device.id === account.deviceId ? 0 : 1);
+    const height = items * 40 + 8;
+    const left = Math.max(
+      8,
+      Math.min(rect.right - width, window.innerWidth - width - 8),
+    );
+    let top = rect.bottom + 6;
+    if (top + height > window.innerHeight - 8) {
+      top = Math.max(8, rect.top - height - 6);
+    }
+    setMenuPos({ top, left });
+    setMenuId(device.id);
+  }
+
+  function openRename(device: DeviceView) {
+    closeMenu();
+    setRenameDraft(device.name);
+    setRenameTarget(device);
+  }
+
+  async function submitRename() {
+    if (!renameTarget || renameBusy) return;
+    const next = renameDraft.trim();
+    if (!next) {
+      notify("设备名称不能为空", "error");
+      return;
+    }
+    if (next === renameTarget.name) {
+      setRenameTarget(null);
+      return;
+    }
+    setRenameBusy(true);
+    try {
+      await renameDevice(renameTarget.id, next);
+      notify(`备注已改为「${next}」`, "success");
+      setRenameTarget(null);
+    } catch (error) {
+      notify(`修改备注失败：${errorLine(error)}`, "error");
+    } finally {
+      setRenameBusy(false);
+    }
+  }
+
+  function openDelete(device: DeviceView) {
+    closeMenu();
+    setDeleteTarget(device);
+  }
+
+  async function confirmDelete() {
+    if (!deleteTarget || deleteBusy) return;
+    const name = deleteTarget.name;
+    setDeleteBusy(true);
+    try {
+      await deleteDevice(deleteTarget.id);
+      // 删掉的设备不能继续留在批量选择里，否则群控 / 传文件会带上无效 ID。
+      if (selectedIds.includes(deleteTarget.id)) {
+        onToggleSelect(deleteTarget.id);
+      }
+      notify(`已删除设备「${name}」`, "success");
+      setDeleteTarget(null);
+    } catch (error) {
+      notify(`删除失败：${errorLine(error)}`, "error");
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
+
+  // 批量删除：逐台调用，单台失败不影响其它设备，最后汇总结果。
+  async function confirmBatchDelete() {
+    if (batchDeleting) return;
+    const targets = devices.filter(
+      (device) =>
+        selectedIds.includes(device.id) && device.id !== account.deviceId,
+    );
+    if (targets.length === 0) {
+      setBatchDeleteOpen(false);
+      return;
+    }
+    setBatchDeleting(true);
+    let ok = 0;
+    let failed = 0;
+    let firstError = "";
+    for (const device of targets) {
+      try {
+        await deleteDevice(device.id);
+        ok += 1;
+      } catch (error) {
+        failed += 1;
+        if (!firstError) firstError = errorLine(error);
+      }
+    }
+    setBatchDeleting(false);
+    setBatchDeleteOpen(false);
+    onClearSelection();
+    if (failed === 0) {
+      notify(`已删除 ${ok} 台设备`, "success");
+    } else {
+      notify(
+        `已删除 ${ok} 台，${failed} 台失败：${firstError}`,
+        "error",
+      );
+    }
+  }
+
+  /* ---------------------------------------------------- 卡片拖拽排序 */
+
+  function resetSortDrag() {
+    setSortDragId(null);
+    setSortOverId(null);
+  }
+
+  function handleCardDragStart(
+    device: DeviceView,
+    event: DragEvent<HTMLElement>,
+  ) {
+    // 正在拖文件时不启动排序，避免两套拖拽打架。
+    if (dragging) {
+      event.preventDefault();
+      return;
+    }
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData(ORDER_MIME, device.id);
+    setSortDragId(device.id);
+    setSortOverId(null);
+  }
+
+  function reorderDevices(sourceId: string, targetId: string) {
+    if (sourceId === targetId) return;
+    const ids = orderedDevices.map((device) => device.id);
+    const from = ids.indexOf(sourceId);
+    const to = ids.indexOf(targetId);
+    if (from < 0 || to < 0) return;
+    ids.splice(from, 1);
+    ids.splice(to, 0, sourceId);
+    setManualOrder(ids);
+    saveWallOrder(ids);
+  }
+
+  /* ------------------------------------------------- 置顶 / 分组 / 唤醒 */
+
+  function togglePin(device: DeviceView) {
+    closeMenu();
+    setPinnedIds((current) => {
+      const next = current.includes(device.id)
+        ? current.filter((id) => id !== device.id)
+        : [device.id, ...current];
+      saveIdList(WALL_PINNED_KEY, next);
+      return next;
+    });
+    notify(
+      pinnedIds.includes(device.id) ? "已取消置顶" : "已置顶",
+      "success",
+    );
+  }
+
+  function openGroup(device: DeviceView) {
+    closeMenu();
+    setGroupDraft(groups[device.id] ?? "");
+    setGroupTarget(device);
+  }
+
+  function saveGroup() {
+    if (!groupTarget) return;
+    const name = groupDraft.trim();
+    const targetId = groupTarget.id;
+    setGroups((current) => {
+      const next = { ...current };
+      if (name) next[targetId] = name;
+      else delete next[targetId];
+      saveWallGroups(next);
+      return next;
+    });
+    setGroupTarget(null);
+    notify(name ? `已归入分组「${name}」` : "已清除分组", "success");
+  }
+
+  function clearGroup() {
+    if (!groupTarget) return;
+    const targetId = groupTarget.id;
+    setGroups((current) => {
+      const next = { ...current };
+      delete next[targetId];
+      saveWallGroups(next);
+      return next;
+    });
+    setGroupTarget(null);
+    notify("已清除分组", "success");
+  }
+
+  function openWake(device: DeviceView) {
+    closeMenu();
+    setWakeTarget(device);
+    setWakeMac("");
+    setWakeBroadcast(suggestBroadcast(device.ip));
+    setWakeHelper("");
+  }
+
+  async function submitWake() {
+    const mac = wakeMac.trim();
+    if (!/^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$|^[0-9a-f]{12}$/i.test(mac)) {
+      notify("MAC 地址格式应为 AA:BB:CC:DD:EE:FF", "error");
+      return;
+    }
+    const broadcast = wakeBroadcast.trim() || undefined;
+    const helper = wakeHelpers.find((device) => device.id === wakeHelper);
+    setWakeBusy(true);
+    try {
+      if (helper) {
+        await wakeViaDevice(helper.id, mac, broadcast);
+        notify(
+          `已请「${helper.name}」代发唤醒包；目标在同一局域网时，几秒后会开机`,
+          "success",
+        );
+      } else {
+        await wakeOnLan(mac, broadcast);
+        notify(
+          `已向 ${broadcast ?? "255.255.255.255"} 广播唤醒包；若目标在同一局域网，几秒后会开机`,
+          "success",
+        );
+      }
+      setWakeTarget(null);
+    } catch (error) {
+      notify(
+        `${helper ? "代发唤醒包" : "发送唤醒包"}失败：${errorLine(error)}`,
+        "error",
+      );
+    } finally {
+      setWakeBusy(false);
+    }
   }
 
   async function copyValue(label: string, value: string) {
@@ -1235,6 +1758,11 @@ export default function WallPage(props: WallPageProps) {
     const rejecting = dropRejectId === device.id;
     const transfer = transfers[device.id];
     const showTransfer = transfer && transfer.status !== "cancelled";
+    const pinned = pinnedIds.includes(device.id);
+    const group = groups[device.id];
+    const sameLan = localAddresses.some((address) =>
+      sameLanSegment(address, device.ip),
+    );
     const cardClass = [
       "wall-card",
       selected ? "is-selected" : "",
@@ -1242,6 +1770,8 @@ export default function WallPage(props: WallPageProps) {
       isDragOver && !blocked ? "is-drop-over" : "",
       isDragOver && blocked ? "is-drop-blocked" : "",
       rejecting ? "is-drop-reject" : "",
+      sortDragId === device.id ? "is-sort-drag" : "",
+      sortOverId === device.id && sortDragId !== device.id ? "is-sort-over" : "",
     ]
       .filter(Boolean)
       .join(" ");
@@ -1253,10 +1783,13 @@ export default function WallPage(props: WallPageProps) {
         role="button"
         tabIndex={0}
         aria-label={`打开 ${device.name}`}
+        draggable
         onClick={() => onOpenDevice(device.id)}
         onKeyDown={(event) =>
           activateCard(event, () => onOpenDevice(device.id))
         }
+        onDragStart={(event) => handleCardDragStart(device, event)}
+        onDragEnd={resetSortDrag}
         onDragEnter={(event) => handleCardDragEnter(device, event)}
         onDragOver={(event) => handleCardDragOver(device, event)}
         onDragLeave={(event) => handleCardDragLeave(device, event)}
@@ -1311,10 +1844,23 @@ export default function WallPage(props: WallPageProps) {
 
         <div className="wall-card-body">
           <div className="wall-card-head">
+            {pinned && (
+              <Pin
+                size={12}
+                strokeWidth={2}
+                className="wall-pin"
+                aria-label="已置顶"
+              />
+            )}
             <strong className="wall-card-name" title={device.name}>
               {device.name}
             </strong>
             {isLocal && <span className="badge badge-muted wall-local">本机</span>}
+            {group && (
+              <span className="wall-group-chip" title={`分组：${group}`}>
+                {group}
+              </span>
+            )}
           </div>
 
           <div className="wall-card-meta">
@@ -1330,6 +1876,15 @@ export default function WallPage(props: WallPageProps) {
             <span className="wall-card-os" title={systemTitle}>
               {device.os}
             </span>
+            {sameLan && (
+              <span
+                className="wall-lan-chip"
+                title="与本机 IP 在同一网段，通常可以局域网直连"
+              >
+                <Network size={11} strokeWidth={2} />
+                同网段
+              </span>
+            )}
           </div>
 
           <div className="wall-metrics">
@@ -1352,28 +1907,61 @@ export default function WallPage(props: WallPageProps) {
               : `最后在线 ${formatLastSeen(device.lastSeen)}`}
           </span>
           <div className="wall-card-actions">
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={(event) => {
-                event.stopPropagation();
-                onOpenDevice(device.id);
-              }}
-            >
-              <MonitorPlay size={14} strokeWidth={1.75} />
-              控制
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={(event) => {
-                event.stopPropagation();
-                onFiles(device.id);
-              }}
-            >
-              <FolderUp size={14} strokeWidth={1.75} />
-              文件
-            </button>
+            {device.online ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onOpenDevice(device.id);
+                  }}
+                >
+                  <MonitorPlay size={14} strokeWidth={1.75} />
+                  控制
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onFiles(device.id);
+                  }}
+                >
+                  <FolderUp size={14} strokeWidth={1.75} />
+                  文件
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                title="远程开机（Wake-on-LAN）"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  openWake(device);
+                }}
+              >
+                <Power size={14} strokeWidth={1.75} />
+                唤醒
+              </button>
+            )}
+            {canManage && (
+              <button
+                type="button"
+                className={`icon-btn wall-menu-btn ${
+                  menuId === device.id ? "is-open" : ""
+                }`}
+                data-wall-menu-toggle
+                aria-label={`${device.name} 的更多操作`}
+                aria-haspopup="menu"
+                aria-expanded={menuId === device.id}
+                title="修改备注 / 删除设备"
+                onClick={(event) => toggleMenu(event, device)}
+              >
+                <MoreHorizontal size={16} strokeWidth={1.75} />
+              </button>
+            )}
           </div>
         </div>
       </article>
@@ -1388,6 +1976,11 @@ export default function WallPage(props: WallPageProps) {
     const rejecting = dropRejectId === device.id;
     const transfer = transfers[device.id];
     const showTransfer = transfer && transfer.status !== "cancelled";
+    const pinned = pinnedIds.includes(device.id);
+    const group = groups[device.id];
+    const sameLan = localAddresses.some((address) =>
+      sameLanSegment(address, device.ip),
+    );
     const rowClass = [
       "wall-row",
       selected ? "is-selected" : "",
@@ -1438,10 +2031,28 @@ export default function WallPage(props: WallPageProps) {
 
         <div className="wall-cell-device">
           <span className="wall-device-icon" aria-hidden="true">
-            <Monitor size={16} strokeWidth={1.75} />
+            {pinned ? (
+              <Pin size={14} strokeWidth={2} className="wall-pin" />
+            ) : (
+              <Monitor size={16} strokeWidth={1.75} />
+            )}
           </span>
           <strong title={device.name}>{device.name}</strong>
           {isLocal && <span className="badge badge-muted wall-local">本机</span>}
+          {group && (
+            <span className="wall-group-chip" title={`分组：${group}`}>
+              {group}
+            </span>
+          )}
+          {sameLan && (
+            <span
+              className="wall-lan-chip"
+              title="与本机 IP 在同一网段，通常可以局域网直连"
+            >
+              <Network size={11} strokeWidth={2} />
+              同网段
+            </span>
+          )}
           {isDragOver && (
             <span
               className={`wall-row-drop-hint ${blocked ? "is-blocked" : ""}`}
@@ -1484,17 +2095,50 @@ export default function WallPage(props: WallPageProps) {
               onCancel={() => void cancelWallUpload(device.id)}
             />
           ) : (
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={(event) => {
-                event.stopPropagation();
-                onOpenDevice(device.id);
-              }}
-            >
-              <MonitorPlay size={14} strokeWidth={1.75} />
-              控制
-            </button>
+            <>
+              {device.online ? (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onOpenDevice(device.id);
+                  }}
+                >
+                  <MonitorPlay size={14} strokeWidth={1.75} />
+                  控制
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  title="远程开机（Wake-on-LAN）"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    openWake(device);
+                  }}
+                >
+                  <Power size={14} strokeWidth={1.75} />
+                  唤醒
+                </button>
+              )}
+              {canManage && (
+                <button
+                  type="button"
+                  className={`icon-btn wall-menu-btn ${
+                    menuId === device.id ? "is-open" : ""
+                  }`}
+                  data-wall-menu-toggle
+                  aria-label={`${device.name} 的更多操作`}
+                  aria-haspopup="menu"
+                  aria-expanded={menuId === device.id}
+                  title="修改备注 / 删除设备"
+                  onClick={(event) => toggleMenu(event, device)}
+                >
+                  <MoreHorizontal size={16} strokeWidth={1.75} />
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -1658,6 +2302,23 @@ export default function WallPage(props: WallPageProps) {
         </div>
 
         <div className="wall-toolbar-actions">
+          {groupNames.length > 0 && (
+            <select
+              className="wall-group-select"
+              value={groupFilter}
+              onChange={(event) => setGroupFilter(event.target.value)}
+              aria-label="按分组筛选"
+              title="按分组筛选"
+            >
+              <option value="all">全部分组</option>
+              <option value="none">未分组</option>
+              {groupNames.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          )}
           <button
             type="button"
             className="icon-btn wall-refresh"
@@ -1795,6 +2456,16 @@ export default function WallPage(props: WallPageProps) {
               <FolderUp size={14} strokeWidth={1.75} />
               传文件
             </button>
+            {canManage && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm is-danger"
+                onClick={() => setBatchDeleteOpen(true)}
+              >
+                <Trash2 size={14} strokeWidth={1.75} />
+                删除
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-ghost btn-sm"
@@ -1806,6 +2477,354 @@ export default function WallPage(props: WallPageProps) {
           </div>
         </div>
       )}
+
+      {menuDevice && menuPos && (
+        <div
+          className="wall-menu"
+          style={{ top: menuPos.top, left: menuPos.left }}
+          role="menu"
+          aria-label={`${menuDevice.name} 的更多操作`}
+          data-wall-menu
+          onClick={(event) => event.stopPropagation()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="wall-menu-item"
+            autoFocus
+            onClick={() => openRename(menuDevice)}
+          >
+            <PencilLine size={15} strokeWidth={1.75} />
+            修改备注
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="wall-menu-item"
+            onClick={() => openGroup(menuDevice)}
+          >
+            <Tag size={15} strokeWidth={1.75} />
+            设置分组
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="wall-menu-item"
+            onClick={() => togglePin(menuDevice)}
+          >
+            {pinnedIds.includes(menuDevice.id) ? (
+              <PinOff size={15} strokeWidth={1.75} />
+            ) : (
+              <Pin size={15} strokeWidth={1.75} />
+            )}
+            {pinnedIds.includes(menuDevice.id) ? "取消置顶" : "置顶"}
+          </button>
+          {!menuDevice.online && (
+            <button
+              type="button"
+              role="menuitem"
+              className="wall-menu-item"
+              onClick={() => openWake(menuDevice)}
+            >
+              <Power size={15} strokeWidth={1.75} />
+              远程开机
+            </button>
+          )}
+          {menuDevice.id !== account.deviceId && (
+            <button
+              type="button"
+              role="menuitem"
+              className="wall-menu-item is-danger"
+              onClick={() => openDelete(menuDevice)}
+            >
+              <Trash2 size={15} strokeWidth={1.75} />
+              删除设备
+            </button>
+          )}
+        </div>
+      )}
+
+      <Modal
+        open={renameTarget !== null}
+        onClose={() => {
+          if (!renameBusy) setRenameTarget(null);
+        }}
+        title="修改设备备注"
+        subtitle={renameTarget ? `设备 ID：${renameTarget.id}` : undefined}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={renameBusy}
+              onClick={() => setRenameTarget(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void submitRename()}
+              disabled={!renameDraft.trim() || renameBusy}
+            >
+              {renameBusy ? "保存中…" : "保存备注"}
+            </button>
+          </>
+        }
+      >
+        <label className="field">
+          <span>备注名称</span>
+          <div className="field-control">
+            <PencilLine size={15} />
+            <input
+              value={renameDraft}
+              onChange={(event) => setRenameDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") submitRename();
+              }}
+              placeholder="例如：书房 · 主力机"
+              maxLength={24}
+              autoFocus
+            />
+          </div>
+        </label>
+      </Modal>
+
+      <Modal
+        open={deleteTarget !== null}
+        onClose={() => {
+          if (!deleteBusy) setDeleteTarget(null);
+        }}
+        title="删除设备"
+        subtitle={deleteTarget ? `设备 ID：${deleteTarget.id}` : undefined}
+        width={440}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={deleteBusy}
+              onClick={() => setDeleteTarget(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => void confirmDelete()}
+              disabled={deleteBusy}
+            >
+              <Trash2 size={14} />
+              {deleteBusy ? "删除中…" : "删除设备"}
+            </button>
+          </>
+        }
+      >
+        <div className="wall-confirm">
+          <span className="wall-confirm-icon">
+            <ShieldAlert size={20} />
+          </span>
+          <div>
+            <strong>
+              确定要删除「{deleteTarget?.name ?? ""}」吗？
+            </strong>
+            <p>
+              设备会从账号中移除、令牌立即吊销，正在进行的会话会断开；该设备下次登录同一账号会重新出现在屏幕墙里。
+            </p>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={batchDeleteOpen}
+        onClose={() => {
+          if (!batchDeleting) setBatchDeleteOpen(false);
+        }}
+        title="删除所选设备"
+        subtitle={`共 ${batchTargets.length} 台`}
+        width={460}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={batchDeleting}
+              onClick={() => setBatchDeleteOpen(false)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => void confirmBatchDelete()}
+              disabled={batchDeleting || batchTargets.length === 0}
+            >
+              <Trash2 size={14} />
+              {batchDeleting
+                ? "删除中…"
+                : `删除 ${batchTargets.length} 台设备`}
+            </button>
+          </>
+        }
+      >
+        <div className="wall-confirm">
+          <span className="wall-confirm-icon">
+            <ShieldAlert size={20} />
+          </span>
+          <div>
+            <strong>
+              确定要删除选中的 {batchTargets.length} 台设备吗？
+            </strong>
+            <ul className="wall-confirm-list">
+              {batchTargets.slice(0, 6).map((device) => (
+                <li key={device.id}>{device.name}</li>
+              ))}
+              {batchTargets.length > 6 && (
+                <li>还有 {batchTargets.length - 6} 台…</li>
+              )}
+            </ul>
+            <p>
+              删除后令牌立即吊销，正在进行的会话会断开；设备下次登录同一账号会重新出现在屏幕墙里。
+            </p>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={groupTarget !== null}
+        onClose={() => setGroupTarget(null)}
+        title="设置分组"
+        subtitle={groupTarget ? `设备：${groupTarget.name}` : undefined}
+        width={420}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-ghost is-danger wall-danger-text"
+              onClick={clearGroup}
+              disabled={!groupTarget || !groups[groupTarget.id]}
+            >
+              清除分组
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => setGroupTarget(null)}
+            >
+              取消
+            </button>
+            <button type="button" className="btn btn-primary" onClick={saveGroup}>
+              保存
+            </button>
+          </>
+        }
+      >
+        <label className="field">
+          <span>分组名称</span>
+          <div className="field-control">
+            <Tag size={15} />
+            <input
+              value={groupDraft}
+              onChange={(event) => setGroupDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") saveGroup();
+              }}
+              placeholder="例如：家里 / 公司 / 客户"
+              maxLength={12}
+              list="wall-group-options"
+              autoFocus
+            />
+            <datalist id="wall-group-options">
+              {groupNames.map((name) => (
+                <option key={name} value={name} />
+              ))}
+            </datalist>
+          </div>
+        </label>
+        <p className="notice wall-modal-note wall-group-note">
+          分组只保存在本机，不会同步到服务器；设备较多时可以用它快速筛选。
+        </p>
+      </Modal>
+
+      <Modal
+        open={wakeTarget !== null}
+        onClose={() => {
+          if (!wakeBusy) setWakeTarget(null);
+        }}
+        title="远程开机"
+        subtitle={wakeTarget ? `目标：${wakeTarget.name}` : undefined}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={wakeBusy}
+              onClick={() => setWakeTarget(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={wakeBusy}
+              onClick={() => void submitWake()}
+            >
+              {wakeBusy ? "发送中…" : "发送唤醒包"}
+            </button>
+          </>
+        }
+      >
+        <div className="wall-wake">
+          <p className="wall-modal-intro">
+            {wakeHelper
+              ? "唤醒包由所选设备代发：它必须和目标在同一局域网，发出前会在那台电脑上弹出授权请求，需要有人点「允许」。"
+              : "唤醒包由这台电脑发出，目标必须与本机在同一局域网（或路由器已配置定向广播）。"}
+            目标还需在 BIOS 和网卡属性中开启「网络唤醒 / Wake on Magic Packet」。
+          </p>
+          <div className="wall-fields">
+            {wakeHelpers.length > 0 && (
+              <label className="field">
+                <span>发送方式</span>
+                <div className="field-control">
+                  <select
+                    value={wakeHelper}
+                    onChange={(event) => setWakeHelper(event.target.value)}
+                    aria-label="选择唤醒包发送方式"
+                  >
+                    <option value="">由这台电脑广播（同网段）</option>
+                    {wakeHelpers.map((device) => (
+                      <option key={device.id} value={device.id}>
+                        通过「{device.name}」代发（异地）
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </label>
+            )}
+            <label className="field">
+              <span>目标网卡 MAC</span>
+              <div className="field-control">
+                <input
+                  value={wakeMac}
+                  onChange={(event) => setWakeMac(event.target.value)}
+                  placeholder="AA:BB:CC:DD:EE:FF"
+                  autoFocus
+                />
+              </div>
+            </label>
+            <label className="field">
+              <span>广播地址</span>
+              <div className="field-control">
+                <input
+                  value={wakeBroadcast}
+                  onChange={(event) => setWakeBroadcast(event.target.value)}
+                  placeholder="255.255.255.255"
+                />
+              </div>
+            </label>
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         open={pendingDrop !== null}

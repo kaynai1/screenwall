@@ -27,6 +27,11 @@ export type ControlInfo = {
    */
   link?: "relay" | "direct" | "p2p";
   /**
+   * 走中转时 P2P 尝试失败的原因；没尝试过或打洞成功时缺省。
+   * 界面用来解释「为什么这次走了服务器中转」。
+   */
+  p2pNote?: string | null;
+  /**
    * 握手后双方能力交集（`welcome.caps`）；`null` / 缺省表示尚未握手、能力未知。
    * 标识与 `crates/proto/src/caps.rs` 一致，例如 `audio.volume`。
    */
@@ -1699,6 +1704,8 @@ export type ActiveControl = {
   codec?: "mjpeg" | "h264";
   /** 这条会话实际走的链路；旧后端不带这个字段。 */
   link?: "relay" | "direct" | "p2p";
+  /** 走中转时 P2P 打洞失败的原因；没有尝试或打洞成功时为空。 */
+  p2pNote?: string | null;
   /** 被控端整机 CPU 占用百分比（0–100）。 */
   cpu?: number;
   /** 被控端整机内存占用百分比（0–100）。 */

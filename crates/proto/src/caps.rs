@@ -47,6 +47,10 @@ pub const FILE_SHA256: &str = "file.sha256";
 pub const CLIPBOARD_TEXT: &str = "clipboard.text";
 /// 图片剪贴板双向同步（`ClipboardSync.image`，base64 PNG）。
 pub const CLIPBOARD_IMAGE: &str = "clipboard.image";
+/// 文件剪贴板双向同步（`ClipboardSync.files`，base64 原始字节）。
+///
+/// 只有小文件会同步：被控端把内容写进临时目录，再把路径放回剪贴板。
+pub const CLIPBOARD_FILES: &str = "clipboard.files";
 /// 远程发送安全注意序列（Ctrl+Alt+Del，`sas` / `sas.ok`）。
 ///
 /// 被控端会优先调用 `sas.dll!SendSAS`，失败时降级为普通按键并回 `sas.ok`。
@@ -120,6 +124,7 @@ pub const CURRENT: &[&str] = &[
     FILE_SHA256,
     CLIPBOARD_TEXT,
     CLIPBOARD_IMAGE,
+    CLIPBOARD_FILES,
     INPUT_SAS,
     INPUT_UIPI,
     INPUT_GAMEPAD,
@@ -410,6 +415,8 @@ mod tests {
         assert!(!Capabilities::legacy().contains(CLIPBOARD_IMAGE));
         assert!(Capabilities::current().contains(CLIPBOARD_IMAGE));
         assert!(Capabilities::current().contains(CLIPBOARD_TEXT));
+        assert!(!Capabilities::legacy().contains(CLIPBOARD_FILES));
+        assert!(Capabilities::current().contains(CLIPBOARD_FILES));
     }
 
     #[test]

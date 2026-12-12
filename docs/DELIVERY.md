@@ -582,3 +582,15 @@ sidecar 模式下：
 | 手柄读数为零 | `crates/client/Cargo.toml` 的 `gilrs` 改为 `default-features = false, features = ["xinput"]`：WGI 后端要求窗口获得焦点才更新状态，部分虚拟/老手柄在 WGI 下只报零，导致「管理 → 手柄」能看到设备但实时输入全是 0；XInput 轮询不受焦点影响，实体 Xbox / XInput 兼容与常见虚拟手柄均可正常读取，电量与 ff 继续可用 |
 | 全屏工具条遮挡 | 桌面控制页 `body.is-immersive` 状态下工具条默认收成「工具」小胶囊（单击展开、⌄ 收起）；长按 320ms 或拖左侧把手可移动，`clampDock` 限制在窗口内，位置与收起状态存 `localStorage["screenwall.client.dock"]`；窗口模式保持原样 |
 | 诊断页说明 | 「管理 → 手柄」页顶部注明是只读页面：需要按实体手柄观察灯和数值，点页面图标不会发送输入 |
+
+## 未发布（2026-12-13）：屏幕墙管理与文件剪贴板
+
+| 项目 | 内容 |
+| --- | --- |
+| 屏幕墙备注 / 删除 | 每张卡片和每个列表行的「⋯」菜单新增「修改备注」「删除设备」：备注弹窗预填原名称；删除需二次确认，删除后令牌立即吊销，本机设备不显示删除项。所有页面通过 `subscribeDevices` 自动刷新 |
+| 批量删除 | 勾选多台设备后，选中栏新增「删除」：确认弹窗列出待删设备（最多 6 台），逐台调用 `delete_device` 并汇总成功/失败数量；本机设备自动跳过 |
+| 排序、置顶与分组 | 在线设备优先；卡片可拖拽排序（自定义 MIME `application/x-screenwall-device`，与拖文件互不干扰）；「⋯ → 置顶」把设备排到最前；「⋯ → 设置分组」给设备打本机标签，工具栏出现分组下拉（全部 / 未分组 / 各分组）。顺序、置顶、分组分别存 `localStorage` 的 `wall-order` / `wall-pinned` / `wall-groups`，不同步服务器 |
+| 离线唤醒 | 离线设备卡片和列表行新增「唤醒」：弹窗填目标 MAC，广播地址按设备 IP 自动建议 `A.B.C.255`；可由本机直接广播，也可选一台在线设备代发（`wake_via_device`），并提示需在 BIOS / 网卡开启 Wake on Magic Packet |
+| 同网段提示 | 设备 IP 与本机局域网地址前三段一致时显示「同网段」chip，提示可走局域网直连 |
+| 文件剪贴板 | 协议新增 `ClipboardSync.files` 与能力 `clipboard.files`（只进 `CURRENT`）。Windows 端读 `CF_HDROP`（`DragQueryFileW`），只接受普通文件、最多 8 个、合计 ≤8 MB；接收端把 base64 解码到 `%TEMP%\ScreenWall-Clipboard\<pid>-<seq>\` 后写 `DROPFILES` + `CF_HDROP`，在资源管理器里可直接粘贴；文件名做非法字符过滤与长度截断。旧版本对端不协商该能力即不发送 |
+| P2P 失败原因 | 打洞失败仍静默回退中转，但 `ControlInfo` 新增 `p2pNote`：超时、被拒绝、缺少打洞地址或凭据、套接字错误等具体原因显示在控制页连接信息下方，便于判断是网络还是对端问题 |

@@ -32,8 +32,8 @@ use screenwall_proto::cloud::{decode_tunnel_frame, encode_tunnel_frame, TunnelKi
 use screenwall_proto::messages::pad::MAX_PADS;
 use screenwall_proto::{
     decode_frame, AudioCodec, AudioSource, AudioStats, AudioSub, AudioUnsub, AudioVolume,
-    AudioVolumeGet, Capabilities, ClipboardSync, DisplayInfo, FrameCodec, FrameType, Hello,
-    InputBatch, InputEvent, Message, PeerInfo, Ping, PowerAction, PowerRequest, SasMethod,
+    AudioVolumeGet, Capabilities, ClipboardFile, ClipboardSync, DisplayInfo, FrameCodec, FrameType,
+    Hello, InputBatch, InputEvent, Message, PeerInfo, Ping, PowerAction, PowerRequest, SasMethod,
     SecureAttention, StreamKind, VideoBitrate, VideoCodec, VideoKeyframe, VideoSub, VideoUnsub,
     DISPLAY_ALL, INPUT_GAMEPAD, INPUT_SAS, PROTO_VERSION,
 };
@@ -306,6 +306,9 @@ struct ControlInfo {
     /// 这条会话实际走的链路：`relay`（服务器中转）、`direct`（局域网直连）
     /// 或 `p2p`（同账号 UDP 打洞）。界面按它显示「连接方式」。
     link: &'static str,
+    /// 走中转时，P2P 尝试失败的原因（没尝试过或打洞成功时为 `None`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p2p_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2347,19 +2350,28 @@ impl Drop for P2pBusyGuard<'_> {
     }
 }
 
+/// 一次 P2P 尝试的结果。
+enum P2pAttempt {
+    /// 打洞成功，直接用这条会话。
+    Connected(ControlInfo),
+    /// 真正尝试过但没打通；带上原因，界面可以提示「为什么走了中转」。
+    Failed(String),
+    /// 这次条件不满足（版本、开关、对端离线等），不算失败，不必提示。
+    Skipped,
+}
+
 /// 同账号 P2P 直连：经服务器交换候选地址 → 双向打洞 → 在 QUIC 上建会话。
 ///
-/// 返回 `None` 表示这次不走 P2P（版本不够、打洞失败、对端拒绝），
-/// 调用方继续用服务器中转，用户看不到错误。
+/// 失败时调用方继续用服务器中转；`Failed` 会附上原因透出到界面。
 async fn try_p2p(
     app: &AppHandle,
     shared: &Arc<Shared>,
     device_id: &str,
     client_token: u64,
-) -> Option<ControlInfo> {
+) -> P2pAttempt {
     if shared.quick_mode.load(Ordering::Relaxed) {
         // 连接码会话的目标设备不在本账号下，服务器不会替它转发 P2P 请求。
-        return None;
+        return P2pAttempt::Skipped;
     }
     // 服务器要先认识 `p2p` 信令才会把它转给被控端。服务器版本低于这一档时
     // 发出去没有任何应答，只会让「点控制」白等 8 秒才回退中转——这也正是
@@ -2372,10 +2384,10 @@ async fn try_p2p(
         .is_none_or(|version| update::version_gt(version, P2P_MIN_VERSION));
     if !server_supports_p2p {
         tracing::debug!("服务器版本不支持 p2p 信令，直接走中转");
-        return None;
+        return P2pAttempt::Skipped;
     }
     if !shared.config.read().await.punch_through {
-        return None;
+        return P2pAttempt::Skipped;
     }
     let capable = {
         let devices = shared.devices.read().await;
@@ -2391,16 +2403,18 @@ async fn try_p2p(
             })
     };
     if !capable {
-        return None;
+        return P2pAttempt::Skipped;
     }
     if shared.p2p_busy.swap(true, Ordering::Relaxed) {
-        return None;
+        return P2pAttempt::Skipped;
     }
     let _busy = P2pBusyGuard(&shared.p2p_busy);
 
-    let out = shared.view_tx.read().await.clone()?;
+    let Some(out) = shared.view_tx.read().await.clone() else {
+        return P2pAttempt::Skipped;
+    };
     // 绑定 + STUN 是阻塞的（每个 STUN 服务器上限 2 秒），放阻塞线程池。
-    let (punch, mapping) = tokio::task::spawn_blocking(|| {
+    let (punch, mapping) = match tokio::task::spawn_blocking(|| {
         let mut punch = screenwall_agent::nat::PunchSocket::bind(0)?;
         // 只给 3 秒：拿不到公网映射还能靠内网地址打通，没必要为它
         // 让「点连接」卡上十几秒。
@@ -2408,10 +2422,20 @@ async fn try_p2p(
         Ok::<_, std::io::Error>((punch, mapping))
     })
     .await
-    .ok()?
-    .ok()?;
+    {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => {
+            return P2pAttempt::Failed(format!("创建打洞套接字失败：{error}"));
+        }
+        Err(error) => {
+            return P2pAttempt::Failed(format!("打洞任务异常结束：{error}"));
+        }
+    };
 
-    let port = punch.local_addr().ok()?.port();
+    let port = match punch.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(error) => return P2pAttempt::Failed(format!("读取打洞端口失败：{error}")),
+    };
     let mut candidates: Vec<String> = Vec::new();
     if let Some(mapping) = mapping {
         candidates.push(mapping.public.to_string());
@@ -2420,7 +2444,7 @@ async fn try_p2p(
         candidates.push(format!("{ip}:{port}"));
     }
     if candidates.is_empty() {
-        return None;
+        return P2pAttempt::Failed("没有可用的打洞候选地址".into());
     }
 
     let request = shared
@@ -2440,7 +2464,7 @@ async fn try_p2p(
     .to_string();
     if out.send(ViewOut::Text(offer)).is_err() {
         shared.p2p_waits.lock().unwrap().remove(&request);
-        return None;
+        return P2pAttempt::Skipped;
     }
 
     let answer = match tokio::time::timeout(Duration::from_secs(8), rx).await {
@@ -2448,7 +2472,7 @@ async fn try_p2p(
         _ => {
             shared.p2p_waits.lock().unwrap().remove(&request);
             tracing::debug!("P2P 请求没有应答，回退服务器中转");
-            return None;
+            return P2pAttempt::Failed("等待被控端 P2P 应答超时".into());
         }
     };
     if answer.get("event").and_then(Value::as_str) != Some("answer") {
@@ -2457,7 +2481,11 @@ async fn try_p2p(
             .and_then(|value| value.as_str())
             .unwrap_or("");
         tracing::info!(msg = reason, "被控端拒绝 P2P，回退服务器中转");
-        return None;
+        return P2pAttempt::Failed(if reason.is_empty() {
+            "被控端拒绝 P2P 连接".to_string()
+        } else {
+            format!("被控端拒绝 P2P 连接：{reason}")
+        });
     }
     let peers: Vec<std::net::SocketAddr> = answer
         .get("candidates")
@@ -2481,7 +2509,7 @@ async fn try_p2p(
         .unwrap_or_default()
         .to_string();
     if peers.is_empty() || fingerprint.is_empty() || token.is_empty() {
-        return None;
+        return P2pAttempt::Failed("P2P 应答缺少打洞地址或凭据".into());
     }
 
     match direct::connect_offer(
@@ -2496,10 +2524,10 @@ async fn try_p2p(
     )
     .await
     {
-        Ok(info) => Some(info),
+        Ok(info) => P2pAttempt::Connected(info),
         Err(error) => {
             tracing::info!("P2P 直连失败，回退服务器中转: {error}");
-            None
+            P2pAttempt::Failed(error)
         }
     }
 }
@@ -2556,9 +2584,13 @@ async fn start_control_impl(
     // 重连跳过这一步：打洞要 STUN 3 秒 + 等应答最多 8 秒，而重连的诉求
     // 是「尽快回到原链路」。原链路是 P2P 的，`spawn_reconnect` 会按
     // `direct_link` 直接重建，根本走不到这里；走到这里说明原来就是中转。
+    // 打洞失败的原因留给中转会话，界面可以解释「为什么这次走了中转」。
+    let mut p2p_note: Option<String> = None;
     if !resume {
-        if let Some(info) = try_p2p(app, shared, device_id, client_token).await {
-            return Ok(info);
+        match try_p2p(app, shared, device_id, client_token).await {
+            P2pAttempt::Connected(info) => return Ok(info),
+            P2pAttempt::Failed(reason) => p2p_note = Some(reason),
+            P2pAttempt::Skipped => {}
         }
     }
 
@@ -2589,20 +2621,19 @@ async fn start_control_impl(
     } else {
         APPROVAL_TIMEOUT_SECS + 10
     };
-    let session =
-        match tokio::time::timeout(Duration::from_secs(wait_secs), rx).await {
-            Ok(Ok(Ok(session))) => session,
-            Ok(Ok(Err(message))) => return Err(message),
-            Ok(Err(_)) => return Err("会话请求已取消".into()),
-            Err(_) => {
-                shared.pending_opens.lock().unwrap().remove(&request);
-                return Err(if resume {
-                    "被控端暂未响应".into()
-                } else {
-                    "被控端未确认（等待超时）".into()
-                });
-            }
-        };
+    let session = match tokio::time::timeout(Duration::from_secs(wait_secs), rx).await {
+        Ok(Ok(Ok(session))) => session,
+        Ok(Ok(Err(message))) => return Err(message),
+        Ok(Err(_)) => return Err("会话请求已取消".into()),
+        Err(_) => {
+            shared.pending_opens.lock().unwrap().remove(&request);
+            return Err(if resume {
+                "被控端暂未响应".into()
+            } else {
+                "被控端未确认（等待超时）".into()
+            });
+        }
+    };
 
     let Some(out) = control_out(shared, session).await else {
         return Err("主控连接已断开".into());
@@ -2675,6 +2706,7 @@ async fn start_control_impl(
         request,
         client_token,
         link: "relay",
+        p2p_note,
     })
 }
 
@@ -3685,20 +3717,38 @@ async fn clipboard_loop(shared: Arc<Shared>) {
             seq = clipboard::sequence();
             continue;
         };
-        // 对端没有声明 `clipboard.image` 时只发文本：老被控端只认文本，
-        // 发图片过去它只会当成空文本丢掉，还白占带宽。
+        // 对端没有声明 `clipboard.image` / `clipboard.files` 时只发文本：
+        // 老被控端只认文本，发图片或文件过去它只会当成空文本丢掉，还白占带宽。
         let allow_image = control
             .peer_caps
             .as_ref()
             .is_some_and(|caps| caps.contains(screenwall_proto::caps::CLIPBOARD_IMAGE));
+        let allow_files = control
+            .peer_caps
+            .as_ref()
+            .is_some_and(|caps| caps.contains(screenwall_proto::caps::CLIPBOARD_FILES));
         let message = match clipboard::poll(&mut seq) {
             Some(screenwall_agent::clipboard::Clip::Text(text)) => ClipboardSync::text(text),
             Some(screenwall_agent::clipboard::Clip::Image(png)) if allow_image => {
                 use base64::Engine as _;
                 ClipboardSync::image(base64::engine::general_purpose::STANDARD.encode(&png))
             }
-            // 对端不支持图片：跳过这一轮，等下一次变化。
-            Some(screenwall_agent::clipboard::Clip::Image(_)) | None => continue,
+            Some(screenwall_agent::clipboard::Clip::Files(files)) if allow_files => {
+                use base64::Engine as _;
+                ClipboardSync::files(
+                    files
+                        .into_iter()
+                        .map(|file| ClipboardFile {
+                            name: file.name,
+                            data: base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+                        })
+                        .collect(),
+                )
+            }
+            // 对端不支持图片/文件：跳过这一轮，等下一次变化。
+            Some(screenwall_agent::clipboard::Clip::Image(_))
+            | Some(screenwall_agent::clipboard::Clip::Files(_))
+            | None => continue,
         };
         if let Some(out) = control_out(&shared, control.session).await {
             let _ = send_tunnel_json(&out, control.session, &Message::Clipboard(message));
@@ -3850,7 +3900,8 @@ async fn gamepad_loop(app: AppHandle, shared: Arc<Shared>) {
             if id.is_none() {
                 stop_rumble(&shared, slot, &mut ff[slot]);
                 ff_state[slot] = [0, 0];
-            } else if rumble[slot] != ff_state[slot] && ff_at[slot].elapsed() >= Duration::from_millis(50)
+            } else if rumble[slot] != ff_state[slot]
+                && ff_at[slot].elapsed() >= Duration::from_millis(50)
             {
                 ff_at[slot] = Instant::now();
                 ff_state[slot] = rumble[slot];
@@ -5850,14 +5901,10 @@ async fn handle_view_binary(app: &AppHandle, shared: &Arc<Shared>, data: &[u8]) 
                             && current.peer_caps.as_ref().is_some_and(|caps| {
                                 caps.contains(screenwall_proto::caps::VIDEO_BITRATE)
                             });
-                        if supports_bitrate
-                            && shared.video_kbps.load(Ordering::Relaxed) == 0
-                        {
+                        if supports_bitrate && shared.video_kbps.load(Ordering::Relaxed) == 0 {
                             if let Some(out) = control_out(shared, current.session).await {
-                                let reset = Message::VideoBitrate(VideoBitrate {
-                                    id: ok.id,
-                                    kbps: 0,
-                                });
+                                let reset =
+                                    Message::VideoBitrate(VideoBitrate { id: ok.id, kbps: 0 });
                                 let _ = send_tunnel_json(&out, current.session, &reset);
                             }
                         }

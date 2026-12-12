@@ -4,16 +4,24 @@
 //! 自己刚写进去的内容会记在 `LAST_WRITE` 里，轮询时跳过，避免两端互相回传。
 
 use std::os::raw::c_void;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 const CF_UNICODETEXT: u32 = 13;
 const CF_DIB: u32 = 8;
+/// 资源管理器复制文件时放的文件列表（DROPFILES 结构）。
+const CF_HDROP: u32 = 15;
 const GMEM_MOVEABLE: u32 = 0x0002;
 /// 超过这个长度的文本（字符数）不同步，避免把大段内容塞进控制通道。
 pub const MAX_TEXT_CHARS: usize = 64 * 1024;
 /// 单个图片的最大字节数（PNG 编码后）。超过则不同步，避免撑爆控制通道。
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// 一次剪贴板最多同步的文件数；超过就整批跳过，不做「只复制一部分」。
+pub const MAX_FILE_COUNT: usize = 8;
+/// 一次剪贴板里所有文件的总字节上限。文件内容要 base64 后进控制通道，
+/// 大文件请走「文件传输」页，那里有分块和断点续传。
+pub const MAX_FILES_BYTES: usize = 8 * 1024 * 1024;
 /// 从剪贴板读到的原始 DIB 上限（32 MiB）。超过直接放弃，防止异常大图把内存吃光。
 const MAX_RAW_DIB_BYTES: usize = 32 * 1024 * 1024;
 
@@ -37,10 +45,20 @@ unsafe extern "system" {
     fn GlobalSize(handle: *mut c_void) -> usize;
 }
 
+#[link(name = "shell32")]
+unsafe extern "system" {
+    /// `ifile == 0xFFFFFFFF` 时返回文件数量；否则把第 `ifile` 个路径写进缓冲区。
+    fn DragQueryFileW(hdrop: *mut c_void, ifile: u32, file: *mut u16, chars: u32) -> u32;
+}
+
 static LAST_WRITE: std::sync::Mutex<Option<(u32, String)>> = std::sync::Mutex::new(None);
 /// 自己最近一次写进剪贴板的图片序列号，供轮询跳过回传。
 /// 图片单独记录，避免和文本的 `LAST_WRITE` 互相影响；0 表示本次进程还没写过图片。
 static LAST_IMAGE_SEQ: AtomicU32 = AtomicU32::new(0);
+/// 自己最近一次写进剪贴板的文件序列号，作用同上。
+static LAST_FILE_SEQ: AtomicU32 = AtomicU32::new(0);
+/// 上一次写入文件剪贴板用的临时目录；下次写入成功后清掉，避免无限累积。
+static LAST_FILE_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 /// 当前剪贴板序列号；没有变化就不必读内容。
 pub fn sequence() -> u32 {
@@ -152,29 +170,40 @@ fn text_allowed(text: &str) -> bool {
 // 统一轮询入口
 // ---------------------------------------------------------------------------
 
+/// 剪贴板里同步的一个文件（只保留文件名，接收端不会按它建目录）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipFile {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
 /// 轮询到的一次剪贴板变化。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Clip {
     Text(String),
     /// PNG 编码后的图片字节。
     Image(Vec<u8>),
+    /// 资源管理器里复制的文件。
+    Files(Vec<ClipFile>),
 }
 
 /// 序列号变化且不是自己刚写入的内容时返回这次变化。
 ///
 /// 优先返回文本：很多应用（Excel、Word）复制时同时往剪贴板放位图，
 /// 如果优先返回图片，用户复制表格会被同步成一张图而不是可编辑文本。
-/// 只有在没有文本时才返回图片。
+/// 没有文本时再依次尝试图片和文件。
 pub fn poll(last_seq: &mut u32) -> Option<Clip> {
     let seq = sequence();
     let text_seq = LAST_WRITE
         .lock()
         .ok()
         .and_then(|last| last.as_ref().map(|(written, _)| *written));
-    // 0 是「本进程还没写过图片」的哨兵，不能当成真实序列号参与比较。
+    // 0 是「本进程还没写过」的哨兵，不能当成真实序列号参与比较。
     let written_image_seq = image_sequence();
     let own_image_seq = (written_image_seq != 0).then_some(written_image_seq);
-    if !should_emit_clip(*last_seq, seq, text_seq, own_image_seq) {
+    let written_file_seq = file_sequence();
+    let own_file_seq = (written_file_seq != 0).then_some(written_file_seq);
+    if !should_emit_clip(*last_seq, seq, text_seq, own_image_seq, own_file_seq) {
         // 自己刚写入引起的序列号变化也要吞掉，否则下次轮询会再读一遍旧内容。
         if seq != *last_seq {
             *last_seq = seq;
@@ -188,17 +217,21 @@ pub fn poll(last_seq: &mut u32) -> Option<Clip> {
     if let Some(png) = read_image_png() {
         return Some(Clip::Image(png));
     }
+    if let Some(files) = read_files() {
+        return Some(Clip::Files(files));
+    }
     None
 }
 
-/// 是否需要为这次序列号变化产出内容：变了，且不是自己刚写入的文本或图片。
+/// 是否需要为这次序列号变化产出内容：变了，且不是自己刚写入的文本/图片/文件。
 fn should_emit_clip(
     last_seq: u32,
     seq: u32,
     text_seq: Option<u32>,
     image_seq: Option<u32>,
+    file_seq: Option<u32>,
 ) -> bool {
-    seq != last_seq && text_seq != Some(seq) && image_seq != Some(seq)
+    seq != last_seq && text_seq != Some(seq) && image_seq != Some(seq) && file_seq != Some(seq)
 }
 
 // ---------------------------------------------------------------------------
@@ -302,6 +335,223 @@ pub fn has_image() -> bool {
 /// 自己刚写进剪贴板的图片序列号，供轮询跳过回传（未写过图片时为 0）。
 pub fn image_sequence() -> u32 {
     LAST_IMAGE_SEQ.load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// 文件剪贴板（CF_HDROP）
+// ---------------------------------------------------------------------------
+
+/// 自己刚写进剪贴板的文件序列号，供轮询跳过回传（未写过文件时为 0）。
+pub fn file_sequence() -> u32 {
+    LAST_FILE_SEQ.load(Ordering::Relaxed)
+}
+
+/// 读剪贴板里复制的文件；不是文件、含目录、超过数量/体积上限或任一个
+/// 读不出来时返回 `None`（整批跳过，避免只同步一部分）。
+pub fn read_files() -> Option<Vec<ClipFile>> {
+    // SAFETY: 只调用 Win32 剪贴板 API；DragQueryFileW 返回长度时先查长度再分配，
+    // GetClipboardData 的句柄归剪贴板所有，本函数不释放。
+    let paths = unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP) == 0 {
+            return None;
+        }
+        if !open_clipboard_retry() {
+            return None;
+        }
+        let handle = GetClipboardData(CF_HDROP);
+        let paths = if handle.is_null() {
+            None
+        } else {
+            drag_paths(handle)
+        };
+        CloseClipboard();
+        paths
+    }?;
+    if paths.is_empty() || paths.len() > MAX_FILE_COUNT {
+        return None;
+    }
+
+    let mut total = 0usize;
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let meta = std::fs::metadata(&path).ok()?;
+        // 目录、快捷方式之类不处理：只同步普通文件。
+        if !meta.is_file() {
+            return None;
+        }
+        total = total.checked_add(meta.len() as usize)?;
+        if total > MAX_FILES_BYTES {
+            return None;
+        }
+        let name = path.file_name()?.to_string_lossy().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        files.push(ClipFile { name, bytes });
+    }
+    Some(files)
+}
+
+/// 列出 CF_HDROP 里的路径；数量超过上限或任一路径读不出来时返回 `None`。
+unsafe fn drag_paths(handle: *mut c_void) -> Option<Vec<PathBuf>> {
+    // 0xFFFFFFFF 是 DragQueryFileW 约定的「查询文件数」参数。
+    let count = unsafe { DragQueryFileW(handle, u32::MAX, std::ptr::null_mut(), 0) } as usize;
+    if count == 0 || count > MAX_FILE_COUNT {
+        return None;
+    }
+    let mut paths = Vec::with_capacity(count);
+    for index in 0..count {
+        let len = unsafe { DragQueryFileW(handle, index as u32, std::ptr::null_mut(), 0) } as usize;
+        if len == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; len + 1];
+        let written =
+            unsafe { DragQueryFileW(handle, index as u32, buffer.as_mut_ptr(), (len + 1) as u32) }
+                as usize;
+        if written == 0 {
+            return None;
+        }
+        let text = String::from_utf16_lossy(&buffer[..written]);
+        paths.push(PathBuf::from(text));
+    }
+    Some(paths)
+}
+
+/// 把文件写进临时目录，再把路径放回剪贴板（CF_HDROP）。成功返回 `true`。
+pub fn write_files(files: &[ClipFile]) -> bool {
+    if files.is_empty() || files.len() > MAX_FILE_COUNT {
+        return false;
+    }
+    let total: usize = files.iter().map(|file| file.bytes.len()).sum();
+    if total > MAX_FILES_BYTES {
+        return false;
+    }
+
+    // 每次写入换一个目录：旧目录里的文件可能还被其它程序引用，不能直接覆盖。
+    let dir = std::env::temp_dir()
+        .join("ScreenWall-Clipboard")
+        .join(format!("{}-{}", std::process::id(), sequence()));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+
+    let mut paths = Vec::with_capacity(files.len());
+    let mut used = std::collections::HashSet::new();
+    for (index, file) in files.iter().enumerate() {
+        let mut name = sanitize_file_name(&file.name);
+        if name.is_empty() || name == "." || name == ".." {
+            name = format!("file-{}", index + 1);
+        }
+        // 同名文件加序号，避免后一个覆盖前一个。
+        let mut unique = name.clone();
+        let mut suffix = 2;
+        while !used.insert(unique.to_lowercase()) {
+            unique = format!("{}-{}", name, suffix);
+            suffix += 1;
+        }
+        let path = dir.join(&unique);
+        if std::fs::write(&path, &file.bytes).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return false;
+        }
+        paths.push(path);
+    }
+
+    if !set_file_clipboard(&paths) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return false;
+    }
+    LAST_FILE_SEQ.store(sequence(), Ordering::Relaxed);
+
+    // 新内容已经在剪贴板里，旧临时目录可以清理了。
+    if let Ok(mut last) = LAST_FILE_DIR.lock() {
+        if let Some(old) = last.replace(dir) {
+            let _ = std::fs::remove_dir_all(old);
+        }
+    }
+    true
+}
+
+/// 只保留最后一段文件名，并替换 Windows 不允许出现在文件名里的字符。
+fn sanitize_file_name(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut cleaned: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    // Windows 不允许文件名以空格或点结尾。
+    while cleaned.ends_with(' ') || cleaned.ends_with('.') {
+        cleaned.pop();
+    }
+    if cleaned.chars().count() > 120 {
+        cleaned = cleaned.chars().take(120).collect();
+    }
+    cleaned
+}
+
+/// 把一组绝对路径写进剪贴板（DROPFILES + 双 NUL 结尾的 UTF-16 路径表）。
+fn set_file_clipboard(paths: &[PathBuf]) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    const DROPFILES_BYTES: usize = 20;
+
+    let mut wide: Vec<u16> = Vec::new();
+    for path in paths {
+        wide.extend(path.as_os_str().encode_wide());
+        wide.push(0);
+    }
+    wide.push(0);
+    let bytes = DROPFILES_BYTES + wide.len() * 2;
+
+    // SAFETY: handle 在交给 SetClipboardData 前由本函数负责，失败路径都会 GlobalFree；
+    // GlobalLock/GlobalUnlock、OpenClipboard/CloseClipboard 都成对出现。
+    unsafe {
+        let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if handle.is_null() {
+            return false;
+        }
+        let ptr = GlobalLock(handle) as *mut u8;
+        if ptr.is_null() {
+            GlobalFree(handle);
+            return false;
+        }
+        // DROPFILES { pFiles: u32, pt: POINT, fNC: i32, fWide: i32 }
+        std::ptr::write(ptr as *mut u32, DROPFILES_BYTES as u32);
+        std::ptr::write(ptr.add(4) as *mut i32, 0);
+        std::ptr::write(ptr.add(8) as *mut i32, 0);
+        std::ptr::write(ptr.add(12) as *mut i32, 0);
+        std::ptr::write(ptr.add(16) as *mut i32, 1);
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr() as *const u8,
+            ptr.add(DROPFILES_BYTES),
+            wide.len() * 2,
+        );
+        GlobalUnlock(handle);
+
+        if !open_clipboard_retry() {
+            GlobalFree(handle);
+            return false;
+        }
+        EmptyClipboard();
+        let stored = SetClipboardData(CF_HDROP, handle);
+        CloseClipboard();
+        if stored.is_null() {
+            GlobalFree(handle);
+            return false;
+        }
+    }
+    true
 }
 
 /// `OpenClipboard` 可能被别的进程占用；重试 3 次、每次间隔 30ms 再放弃。
@@ -568,6 +818,34 @@ mod tests {
         assert!(!text_allowed(&huge));
     }
 
+    #[test]
+    fn sanitizes_file_names() {
+        assert_eq!(sanitize_file_name(r"C:\temp\报表.xlsx"), "报表.xlsx");
+        assert_eq!(sanitize_file_name(r"..\..\evil<1>.txt"), "evil_1_.txt");
+        assert_eq!(sanitize_file_name("trailing.  "), "trailing");
+        assert_eq!(sanitize_file_name(""), "");
+        // 超长文件名按字符截断，不会切在 UTF-8 边界中间。
+        let long = "汉".repeat(200);
+        assert_eq!(sanitize_file_name(&long).chars().count(), 120);
+    }
+
+    #[test]
+    fn file_clip_limits_reject_oversized_batches() {
+        let too_many = vec![
+            ClipFile {
+                name: "a".into(),
+                bytes: Vec::new(),
+            };
+            MAX_FILE_COUNT + 1
+        ];
+        assert!(!write_files(&too_many));
+        let too_big = vec![ClipFile {
+            name: "a".into(),
+            bytes: vec![0u8; MAX_FILES_BYTES + 1],
+        }];
+        assert!(!write_files(&too_big));
+    }
+
     fn encode_png(color: png::ColorType, width: u32, height: u32, data: &[u8]) -> Vec<u8> {
         let mut png = Vec::new();
         {
@@ -681,22 +959,27 @@ mod tests {
 
     #[test]
     fn poll_ignores_unchanged_sequence() {
-        assert!(!should_emit_clip(9, 9, None, None));
+        assert!(!should_emit_clip(9, 9, None, None, None));
     }
 
     #[test]
     fn poll_ignores_own_text_write() {
-        assert!(!should_emit_clip(7, 10, Some(10), None));
+        assert!(!should_emit_clip(7, 10, Some(10), None, None));
     }
 
     #[test]
     fn poll_ignores_own_image_write() {
-        assert!(!should_emit_clip(7, 10, None, Some(10)));
+        assert!(!should_emit_clip(7, 10, None, Some(10), None));
+    }
+
+    #[test]
+    fn poll_ignores_own_file_write() {
+        assert!(!should_emit_clip(7, 10, None, None, Some(10)));
     }
 
     #[test]
     fn poll_reports_external_change() {
-        assert!(should_emit_clip(7, 10, Some(6), Some(5)));
+        assert!(should_emit_clip(7, 10, Some(6), Some(5), Some(4)));
     }
 
     #[test]
