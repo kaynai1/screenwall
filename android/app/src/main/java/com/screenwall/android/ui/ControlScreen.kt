@@ -41,6 +41,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -63,6 +64,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -74,6 +76,7 @@ import com.screenwall.android.session.DisplayInfo
 import com.screenwall.android.session.InputMode
 import com.screenwall.android.session.Link
 import com.screenwall.android.session.Phase
+import com.screenwall.android.session.RemoteVolume
 import com.screenwall.android.session.SessionStats
 import com.screenwall.android.session.StreamOptions
 import kotlinx.coroutines.launch
@@ -118,6 +121,8 @@ fun ControlScreen(
     val displays by controller.displays.collectAsState()
     val displayIndex by controller.displayIndex.collectAsState()
     val audioStatus by controller.audioStatus.collectAsState()
+    val remoteVolume by controller.remoteVolume.collectAsState()
+    val volumeSupported by controller.volumeSupported.collectAsState()
 
     var settingsOpen by remember { mutableStateOf(false) }
     var keyboardOpen by remember { mutableStateOf(false) }
@@ -250,11 +255,15 @@ fun ControlScreen(
                 inputMode = inputMode,
                 audioOn = audioOn,
                 audioStatus = audioStatus,
+                volume = remoteVolume,
+                volumeSupported = volumeSupported,
                 stats = stats,
                 onOptions = { controller.updateOptions(it) },
                 onInputMode = { controller.setInputMode(it) },
                 onDisplay = { controller.selectDisplay(it) },
                 onAudio = { controller.toggleAudio() },
+                onVolume = { controller.setRemoteVolume(it) },
+                onMuted = { controller.setRemoteMuted(it) },
                 onDisconnect = {
                     settingsOpen = false
                     onBack()
@@ -418,11 +427,15 @@ private fun SettingsSheet(
     inputMode: InputMode,
     audioOn: Boolean,
     audioStatus: String,
+    volume: RemoteVolume,
+    volumeSupported: Boolean,
     stats: SessionStats,
     onOptions: (StreamOptions) -> Unit,
     onInputMode: (InputMode) -> Unit,
     onDisplay: (Int) -> Unit,
     onAudio: () -> Unit,
+    onVolume: (Float) -> Unit,
+    onMuted: (Boolean) -> Unit,
     onDisconnect: () -> Unit,
 ) {
     Column(
@@ -572,6 +585,50 @@ private fun SettingsSheet(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 13.sp,
             )
+        }
+
+        if (volumeSupported) {
+            SectionTitle("被控端音量")
+            GroupCard {
+                SwitchRow(
+                    title = "静音被控端",
+                    subtitle = if (volume.muted) "对方系统声音已静音" else "调整的是对方电脑的系统音量",
+                    checked = volume.muted,
+                    onChange = onMuted,
+                )
+                var level by remember(volume.level) { mutableStateOf(volume.level) }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.VolumeOff,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Slider(
+                        value = level,
+                        onValueChange = { level = it },
+                        // 拖动过程中不发，松手才下发一条，免得把链路塞满。
+                        onValueChangeFinished = { onVolume(level) },
+                        enabled = !volume.muted,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 10.dp),
+                    )
+                    Text(
+                        text = "${(level * 100).roundToInt()}%",
+                        modifier = Modifier.width(40.dp),
+                        textAlign = TextAlign.End,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 13.sp,
+                    )
+                }
+            }
         }
 
         Spacer(Modifier.height(24.dp))

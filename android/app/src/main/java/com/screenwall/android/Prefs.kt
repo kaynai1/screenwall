@@ -23,7 +23,7 @@ enum class PicturePreset(val label: String, val maxWidth: Int, val fps: Int, val
     /** 0 = 不设上限，被控端只在桌面变化时出帧，实际跟着显示器刷新率走。 */
     Auto("自动帧率", 1280, 0, 65),
     Quality("画质优先", 1920, 30, 80),
-    Balanced("平衡", 1280, 30, 65),
+    Balanced("平衡", 1920, 30, 65),
 }
 
 /** 界面外观：跟系统走，或固定浅色 / 深色（和桌面端双主题一致）。 */
@@ -86,10 +86,13 @@ class Prefs(context: Context) {
 
     fun streamOptions(): StreamOptions {
         val raw = sp.getString(KEY_OPTIONS, null) ?: return StreamOptions()
+        // 旧版本的默认/「平衡」是 1280/30/65：跟着新默认升到 1080p，
+        // 用户手选过的其它组合（例如 1280 + 60fps）保持原样。
+        if (raw == "1280,30,65,1") return StreamOptions()
         return runCatching {
             val parts = raw.split(',')
             StreamOptions(
-                maxWidth = parts.getOrNull(0)?.toIntOrNull() ?: 1280,
+                maxWidth = parts.getOrNull(0)?.toIntOrNull() ?: 1920,
                 fps = parts.getOrNull(1)?.toIntOrNull() ?: 30,
                 quality = parts.getOrNull(2)?.toIntOrNull() ?: 65,
                 preferH264 = parts.getOrNull(3) != "0",

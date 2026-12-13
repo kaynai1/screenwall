@@ -261,6 +261,14 @@ export class Viewer {
     return this.transport === "p2p";
   }
 
+  /** 服务器在 `open.ok` 里声明会消费 `video.ack`（新版服务器才带）。 */
+  private videoAckCapable = false;
+
+  /** 旧服务器会把确认转发给被控端、每帧回一条解析错误，所以没声明就不发。 */
+  get videoAck(): boolean {
+    return this.videoAckCapable;
+  }
+
   /** P2P 链路的最近一秒统计；中转链路返回全 0（调用方继续用解码器统计）。 */
   get p2pStats(): P2pStats {
     return this.p2pSampleValue;
@@ -756,6 +764,8 @@ export class Viewer {
         break;
       }
       case "open.ok": {
+        // 新版服务器会消费 `video.ack`；旧服务器没有这个字段，客户端就不发确认。
+        this.videoAckCapable = value.videoAck === true;
         const session = Number(value.session ?? 0);
         const request = Number(value.request ?? 0);
         const pending = this.pendingOpen;

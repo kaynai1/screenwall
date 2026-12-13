@@ -41,10 +41,16 @@ enum class InputMode { Absolute, Trackpad }
 enum class Link { Relay, P2p }
 
 data class StreamOptions(
-    val maxWidth: Int = 1280,
+    val maxWidth: Int = 1920,
     val fps: Int = 30,
     val quality: Int = 65,
     val preferH264: Boolean = true,
+)
+
+/** 被控端的系统音量；[muted] 与 [level] 各自生效。 */
+data class RemoteVolume(
+    val level: Float = 0f,
+    val muted: Boolean = false,
 )
 
 data class SessionStats(
@@ -115,6 +121,10 @@ class ControlController(
     val audioStatus = MutableStateFlow("关闭")
     val videoDims = MutableStateFlow<Pair<Int, Int>?>(null)
     val isH264 = MutableStateFlow(false)
+    /** 被控端系统音量；`audio.volume.ok` 回来前是 0 / 未静音。 */
+    val remoteVolume = MutableStateFlow(RemoteVolume())
+    /** 协商出的能力里有 `audio.volume` 才显示音量控制。 */
+    val volumeSupported = MutableStateFlow(false)
     val displayIndex = MutableStateFlow(0)
     val notices = MutableSharedFlow<String>(extraBufferCapacity = 8)
     /** P2P 的视频轨道；界面上的 SurfaceViewRenderer 直接挂这支轨道。 */
@@ -123,6 +133,13 @@ class ControlController(
 
     private var p2p: P2pClient? = null
     private var subId = 0
+
+    /** 本次会话协商出的被控端能力（`welcome.caps`）。 */
+    private var peerCaps: Set<String> = emptySet()
+    /** 实际编码宽度（`video.sub.ok`），码率预算按它算。 */
+    private var encodedWidth = 0
+    /** H.264 实时码率（kbps）；0 = 用被控端按分辨率/帧率算的默认值。 */
+    private var liveKbps = 0
 
     @Volatile
     private var audioId = 0
@@ -215,6 +232,10 @@ class ControlController(
         h264.reset()
         videoDims.value = null
         isH264.value = false
+        // 新会话重新协商能力，旧设备的能力和音量信息不能带过去。
+        peerCaps = emptySet()
+        volumeSupported.value = false
+        remoteVolume.value = RemoteVolume()
         viewer.listener = listener
         connectFlow()
     }
@@ -355,6 +376,18 @@ class ControlController(
         prefs.inputMode = mode
     }
 
+    /** 调被控端系统音量（0..1），本地先更新滑块，不等回包。 */
+    fun setRemoteVolume(level: Float) {
+        val next = level.coerceIn(0f, 1f)
+        remoteVolume.value = remoteVolume.value.copy(level = next)
+        viewer.sendSession(JSONObject().put("t", "audio.volume").put("level", next.toDouble()))
+    }
+
+    fun setRemoteMuted(muted: Boolean) {
+        remoteVolume.value = remoteVolume.value.copy(muted = muted)
+        viewer.sendSession(JSONObject().put("t", "audio.volume").put("muted", muted))
+    }
+
     fun selectDisplay(index: Int) {
         if (displayIndex.value == index) return
         displayIndex.value = index
@@ -379,6 +412,9 @@ class ControlController(
     }
 
     private fun sendSubscribe(next: StreamOptions) {
+        // 重订阅会重建编码器，实时码率回到默认值。
+        liveKbps = 0
+        encodedWidth = 0
         // P2P 的媒体轨道只打包 H.264；中继上则按用户偏好，编不出来再回 MJPEG。
         val h264 = link.value == Link.P2p || next.preferH264
         val capped = System.currentTimeMillis() < capUntil && capKbps > 0
@@ -409,14 +445,39 @@ class ControlController(
             .put("proto", 1)
             .put("token", "")
             .put("client", JSONObject().put("name", AppInfo.CLIENT_NAME).put("version", AppInfo.VERSION))
-            // 空数组按 v1 基线处理，可选能力一条都不虚报。
-            .put("caps", JSONArray())
+            // 只声明本机确实支持的能力，不虚报：音频两种编码、被控端音量、
+            // 显示器切换、SAS、UIPI 提示，以及 H.264 实时调码率。老被控端
+            // 回的交集里自然没有它不认识的能力，客户端按 welcome.caps 再开闸。
+            .put(
+                "caps",
+                JSONArray(
+                    listOf(
+                        "audio.opus",
+                        "audio.pcm16",
+                        "audio.volume",
+                        "display.multi",
+                        "input.sas",
+                        "input.uipi",
+                        "video.bitrate",
+                    ),
+                ),
+            )
         viewer.sendSession(hello)
     }
 
     private fun handleMessage(message: JSONObject) {
         when (message.optString("t")) {
-            "welcome" -> sendSubscribe(options.value)
+            "welcome" -> {
+                val caps = message.optJSONArray("caps")
+                peerCaps = (0 until (caps?.length() ?: 0))
+                    .mapNotNull { caps?.optString(it)?.takeIf { cap -> cap.isNotBlank() } }
+                    .toSet()
+                volumeSupported.value = peerCaps.contains("audio.volume")
+                if (volumeSupported.value) {
+                    viewer.sendSession(JSONObject().put("t", "audio.volume.get"))
+                }
+                sendSubscribe(options.value)
+            }
             "display.list" -> {
                 val array = message.optJSONArray("displays") ?: JSONArray()
                 val list = (0 until array.length()).mapNotNull { index ->
@@ -441,9 +502,12 @@ class ControlController(
                 val height = actual?.optInt("h") ?: 0
                 isH264.value = codec == "h264"
                 if (width > 0 && height > 0) {
+                    encodedWidth = width
                     videoDims.value = width to height
                     h264.setExpectedSize(width, height)
                 }
+                // 新订阅的编码器从默认码率起步。
+                liveKbps = 0
                 stats.value = stats.value.copy(
                     width = width,
                     height = height,
@@ -491,6 +555,12 @@ class ControlController(
                 }
             }
             "audio.unsub.ok" -> Unit
+            "audio.volume.ok" -> {
+                remoteVolume.value = RemoteVolume(
+                    level = message.optDouble("level", 0.0).toFloat().coerceIn(0f, 1f),
+                    muted = message.optBoolean("muted"),
+                )
+            }
             "sas.ok" -> {
                 val method = message.optString("method")
                 notice(if (method == "keys") "已降级为普通 Ctrl+Alt+Del 按键" else "已发送 Ctrl+Alt+Del")
@@ -542,8 +612,11 @@ class ControlController(
                 }
                 lastSeq = frame.seq
                 receivedInWindow += 1
-                // 收到即确认：服务器据此把在途帧压到 1–8 帧，慢链路的延迟不会越积越大。
-                viewer.sendSession(JSONObject().put("t", "video.ack").put("seq", frame.seq))
+                // 收到即确认：服务器据此把在途帧压到 1–16 帧，慢链路的延迟不会越积越大。
+                // 旧服务器不认识确认（open.ok 没声明 `videoAck`），别发。
+                if (viewer.videoAckSupported) {
+                    viewer.sendSession(JSONObject().put("t", "video.ack").put("seq", frame.seq))
+                }
             }
             when (frame.codec) {
                 Protocol.CODEC_JPEG -> mjpeg.push(frame.payload)
@@ -634,6 +707,29 @@ class ControlController(
         }
     }
 
+    /** H.264 会话里是否可以用 `video.bitrate` 实时调码率（双方都够新才发）。 */
+    private fun bitrateLive(): Boolean =
+        link.value == Link.Relay && isH264.value && subId != 0 &&
+            peerCaps.contains("video.bitrate")
+
+    /** 与桌面端/采集端一致的默认码率预算（kbps）。 */
+    private fun defaultVideoKbps(width: Int, fps: Int): Int {
+        val base = when {
+            width >= 3000 -> 35_000
+            width >= 2400 -> 20_000
+            width >= 1600 -> 12_000
+            width >= 1200 -> 7_000
+            else -> 4_000
+        }
+        val rate = if (fps == 0) 60 else fps.coerceIn(1, 240)
+        return maxOf(base * rate / 60, 2_000)
+    }
+
+    private fun sendBitrate(kbps: Int) {
+        liveKbps = kbps
+        viewer.sendSession(JSONObject().put("t", "video.bitrate").put("id", subId).put("kbps", kbps))
+    }
+
     /**
      * 每秒看一次排队时长、到手比例和往返延迟：积压就降档，清爽够久再升回去。
      * 不看帧率——桌面静止时被控端本来就是补发帧，帧率低不代表链路跑不动。
@@ -654,6 +750,17 @@ class ControlController(
             capUntil = System.currentTimeMillis() + AUTO_CAP_HOLD_MS
             auto.fine = 0
             auto.slow += 1
+            // H.264 先热更新码率，不动订阅；到下限附近仍拥塞才继续降分辨率/画质。
+            if (bitrateLive()) {
+                val budget = defaultVideoKbps(if (encodedWidth > 0) encodedWidth else auto.width, target)
+                val current = if (liveKbps == 0) budget else minOf(liveKbps, budget)
+                if (current > VIDEO_KBPS_FLOOR) {
+                    sendBitrate(maxOf(current * 3 / 4, VIDEO_KBPS_FLOOR))
+                    auto.slow = 0
+                    auto.warmup = 3
+                    return
+                }
+            }
             val severe = (ratio != null && ratio < AUTO_RATIO_SEVERE) ||
                 delay > AUTO_DELAY_SEVERE_MS ||
                 rtt > 2_500
@@ -679,6 +786,15 @@ class ControlController(
             auto.fine += 1
             if (auto.fine < AUTO_FINE_WINDOWS) return
             auto.fine = 0
+            // 码率之前被压过的，先一节一节升回去；回到默认预算再把画质还回去。
+            if (bitrateLive() && liveKbps > 0) {
+                val budget = defaultVideoKbps(if (encodedWidth > 0) encodedWidth else auto.width, target)
+                if (liveKbps < budget) {
+                    sendBitrate(minOf(liveKbps + liveKbps / 8 + 100, budget))
+                    auto.warmup = 4
+                    return
+                }
+            }
             if (!stepUp()) return
             auto.warmup = 4
             applyStream(options.value.copy(quality = auto.quality, maxWidth = auto.width))
@@ -847,5 +963,7 @@ class ControlController(
         const val AUTO_RATIO_FINE = 0.9
         const val AUTO_RATIO_MIN_FRAMES = 4L
         const val AUTO_CAP_HOLD_MS = 10_000L
+        /** 实时码率的下限：再低画面就没法看了，改走降分辨率。 */
+        const val VIDEO_KBPS_FLOOR = 1_500
     }
 }

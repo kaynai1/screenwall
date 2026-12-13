@@ -70,6 +70,11 @@ class ViewerClient(private val http: OkHttpClient) {
     var session: Int = 0
         private set
 
+    /** 服务器在 `open.ok` 里声明会消费 `video.ack`（新版服务器才带）。 */
+    @Volatile
+    var videoAckSupported: Boolean = false
+        private set
+
     /** 服务器最近一次推送的设备列表（识别码会话只有目标那一台，用它判断直连能力）。 */
     @Volatile
     var lastDevices: List<JSONObject> = emptyList()
@@ -102,6 +107,8 @@ class ViewerClient(private val http: OkHttpClient) {
         val url = "$base/ws/view?token=$encoded"
         val deferred = CompletableDeferred<Unit>()
         ready = deferred
+        // 换服务器重连时先按旧版处理，等这次的 open.ok 再决定。
+        videoAckSupported = false
         val request = Request.Builder().url(url).build()
         val webSocket = http.newWebSocket(
             request,
@@ -254,6 +261,8 @@ class ViewerClient(private val http: OkHttpClient) {
                 if (request == pendingRequest && pendingOpen !== null) {
                     val id = message.optInt("session", 0)
                     session = id
+                    // 旧服务器会把它转给被控端、每帧回一条解析错误，没声明就不发。
+                    videoAckSupported = message.optBoolean("videoAck", false)
                     val pending = pendingOpen
                     pendingOpen = null
                     pending?.complete(id)

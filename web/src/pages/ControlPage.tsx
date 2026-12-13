@@ -117,6 +117,25 @@ const AUTO_CAP_HOLD_MS = 10_000;
 /** 重新订阅后这么久还没等到 `video.sub.ok` 就重发一次（慢链路上它可能被挤掉）。 */
 const SUB_RETRY_MS = 5000;
 
+/** H.264 实时码率的下限（kbps）：再低就糊得没法看，改为降分辨率。 */
+const VIDEO_KBPS_FLOOR = 1_500;
+
+/** 与桌面端/采集端一致的 H.264 默认码率预算（kbps）。 */
+function defaultVideoKbps(width: number, fps: number): number {
+  const base =
+    width >= 3000
+      ? 35_000
+      : width >= 2400
+        ? 20_000
+        : width >= 1600
+          ? 12_000
+          : width >= 1200
+            ? 7_000
+            : 4_000;
+  const rate = fps === 0 ? 60 : Math.min(Math.max(fps, 1), 240);
+  return Math.max(Math.round((base * rate) / 60), 2_000);
+}
+
 type AutoTune = {
   /** 用户手选的档位：自动调整不会越过它。 */
   baseQuality: number;
@@ -192,8 +211,18 @@ function widthAbove(current: number, ceiling: number): number | null {
   return higher[0] ?? null;
 }
 
+/**
+ * 桌面浏览器默认按 1080p 出图；手机 / 平板的触屏设备保持 1280。
+ *
+ * 被控端桌面普遍是 1080p 起步，1280 会在桌面浏览器里明显发软；手机上
+ * 1080p 的 MJPEG 解码和流量都不划算，低一档更稳。链路不够时自动降档
+ * 会继续往下调整。
+ */
+const DESKTOP_POINTER =
+  typeof window.matchMedia === "function" && window.matchMedia("(pointer: fine)").matches;
+
 const DEFAULT_OPTIONS: StreamOptions = {
-  maxWidth: 1280,
+  maxWidth: DESKTOP_POINTER ? 1920 : 1280,
   fps: 30,
   quality: 65,
   preferH264: true,
@@ -241,10 +270,15 @@ function readOptions(): StreamOptions {
           : best,
       QUALITY_OPTIONS[1],
     ).value;
+    const maxWidth = RESOLUTIONS.some((item) => item.value === value.maxWidth)
+      ? (value.maxWidth as number)
+      : DEFAULT_OPTIONS.maxWidth;
+    // 旧版本的默认就是 1280/30/65：桌面浏览器上跟着新默认升到 1080p。
+    // 用户手选过的其他组合（例如 1280 + 60fps）保持不变。
+    const legacyDefault =
+      maxWidth === 1280 && (value.fps ?? 30) === 30 && quality === 65 && value.preferH264 !== false;
     return {
-      maxWidth: RESOLUTIONS.some((item) => item.value === value.maxWidth)
-        ? (value.maxWidth as number)
-        : DEFAULT_OPTIONS.maxWidth,
+      maxWidth: legacyDefault && DESKTOP_POINTER ? 1920 : maxWidth,
       fps: FPS_OPTIONS.includes(value.fps as number) ? (value.fps as number) : DEFAULT_OPTIONS.fps,
       quality,
       preferH264: value.preferH264 !== false,
@@ -434,9 +468,16 @@ export default function ControlPage({
   /** 拥塞时给被控端压的码率上限（kbps，0 表示不限制），`capUntilRef` 之前一直生效。 */
   const capRef = useRef(0);
   const capUntilRef = useRef(0);
+  /** `video.sub.ok` 报回的实际编码参数（码率预算按实际宽度算）。 */
+  const actualRef = useRef<{ w: number; h: number; fps: number; codec: string } | null>(null);
+  /** H.264 实时码率（kbps）；0 = 用被控端按分辨率/帧率算的默认值。 */
+  const liveKbpsRef = useRef(0);
 
   const sendStream = useCallback(
     (next: StreamOptions) => {
+      // 每次（重新）订阅都会重建编码器，实时码率回到默认值。
+      liveKbpsRef.current = 0;
+      actualRef.current = null;
       // H.264 属于 v1 基线（不走能力协商），只要浏览器有 WebCodecs 就能试；
       // 真解不出来时被控端会回 4104，那时再降回 MJPEG。
       const subMessage = (options: StreamOptions) => {
@@ -606,7 +647,8 @@ export default function ControlPage({
       onOpen: () => {
         setPhase("waiting");
         // 图片剪贴板收到后至少能在预览面板里复制/下载，所以无条件声明。
-        const caps = ["clipboard.text", "clipboard.image"];
+        // `video.bitrate`：H.264 会话里让被控端实时调码率，不必重新订阅。
+        const caps = ["clipboard.text", "clipboard.image", "video.bitrate"];
         // 只有浏览器提供 Gamepad API 时才声明手柄能力，老浏览器不会误开。
         if (typeof navigator.getGamepads === "function") {
           caps.push("input.gamepad");
@@ -696,12 +738,15 @@ export default function ControlPage({
             seqMarkRef.current = null;
             receivedRef.current = 0;
             window.clearTimeout(subRetryRef.current);
-            setActual({
+            const actual = {
               w: Number(info?.w ?? 0),
               h: Number(info?.h ?? 0),
               fps: Number(info?.fps ?? 0),
               codec: String(info?.codec ?? "mjpeg"),
-            });
+            };
+            actualRef.current = actual;
+            liveKbpsRef.current = 0;
+            setActual(actual);
             setPhase("streaming");
             break;
           }
@@ -790,9 +835,10 @@ export default function ControlPage({
           }
           seqRef.current = frame.seq;
           receivedRef.current += 1;
-          // 收到即确认：服务器据此做拥塞控制（在途帧数 1–8），
+          // 收到即确认：服务器据此做拥塞控制（在途帧数 1–16），
           // 慢链路上延迟不会越积越大，控制消息也不会被画面压在后面。
-          viewer.sendJson({ t: "video.ack", seq: frame.seq });
+          // 旧服务器不认识确认（open.ok 没声明 `videoAck`），别发。
+          if (viewer.videoAck) viewer.sendJson({ t: "video.ack", seq: frame.seq });
           renderer.push(frame);
           return;
         }
@@ -825,6 +871,24 @@ export default function ControlPage({
       notify("HTTP 访问只能用 MJPEG；部署 HTTPS 后会自动改用 H.264，更省流量也更流畅");
     }
 
+    // H.264 会话里可以先实时调码率：只改编码器参数，不重新订阅，画面不会
+    // 顿一下。被控端旧版本没在 welcome 里声明 `video.bitrate` 时不发，
+    // 仍按原来的逐档降级。
+    const bitrateLive = () =>
+      !viewer.usesP2p &&
+      subIdRef.current !== 0 &&
+      actualRef.current?.codec === "h264" &&
+      capsRef.current.includes("video.bitrate");
+    const bitrateDefault = () => {
+      const actual = actualRef.current;
+      const width = actual && actual.w > 0 ? actual.w : optionsRef.current.maxWidth;
+      return defaultVideoKbps(width, optionsRef.current.fps);
+    };
+    const sendLiveBitrate = (kbps: number) => {
+      liveKbpsRef.current = kbps;
+      viewer.sendJson({ t: "video.bitrate", id: subIdRef.current, kbps });
+    };
+
     // 每秒钟看一次排队时长、到手比例和往返延迟：链路积压就降档，清爽够久再升回去。
     // 降档只改当前订阅（不写 localStorage），用户手选的档位始终是上限。
     // 都不看「帧率」：桌面静止时被控端本来就不出帧，帧率低不代表链路跑不动。
@@ -848,6 +912,19 @@ export default function ControlPage({
         capUntilRef.current = Date.now() + AUTO_CAP_HOLD_MS;
         auto.fine = 0;
         auto.slow += 1;
+        // 先动码率：降分辨率要重新订阅，编码器重建会顿一下；码率降到
+        // 下限仍然拥塞，才继续往下走原来的降档流程。
+        if (bitrateLive()) {
+          const budget = bitrateDefault();
+          const current =
+            liveKbpsRef.current === 0 ? budget : Math.min(liveKbpsRef.current, budget);
+          if (current > VIDEO_KBPS_FLOOR) {
+            sendLiveBitrate(Math.max(Math.floor((current * 3) / 4), VIDEO_KBPS_FLOOR));
+            auto.slow = 0;
+            auto.warmup = 3;
+            return;
+          }
+        }
         // 一半以上的帧都被服务器丢掉了（或积压一秒以上、往返已经两秒半）就是
         // 链路根本跑不动，不用再等第二个统计窗口，一次降两档，别让用户盯着幻灯片等。
         const severe =
@@ -877,6 +954,19 @@ export default function ControlPage({
         auto.fine += 1;
         if (auto.fine < AUTO_FINE_WINDOWS) return;
         auto.fine = 0;
+        // 码率还没回到默认值就先升码率，下一轮清爽再把分辨率/质量还回去。
+        if (bitrateLive() && liveKbpsRef.current > 0) {
+          const budget = bitrateDefault();
+          if (liveKbpsRef.current < budget) {
+            const next = Math.min(
+              liveKbpsRef.current + Math.floor(liveKbpsRef.current / 8) + 100,
+              budget,
+            );
+            sendLiveBitrate(next);
+            auto.warmup = 4;
+            return;
+          }
+        }
         if (!stepUp(auto)) return;
         auto.warmup = 4;
         applyStream({ ...optionsRef.current, quality: auto.quality, maxWidth: auto.width }, false);
