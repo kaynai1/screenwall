@@ -527,6 +527,56 @@
   flex: none;
 }
 
+/* 服务器一键部署：说明 + 命令块 + 复制按钮 */
+
+.set-deploy-hint {
+  margin: 0 0 10px;
+  color: var(--text-3);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.set-deploy-inline {
+  padding: 0 4px;
+  border-radius: var(--r-sm);
+  background: var(--fill-2);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+
+.set-deploy-code {
+  position: relative;
+  padding: 12px 14px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--fill-2);
+}
+
+.set-deploy-code pre {
+  margin: 0;
+}
+
+.set-deploy-code code {
+  display: block;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.7;
+  letter-spacing: 0.01em;
+}
+
+.set-deploy-copy {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  gap: 4px;
+}
+
 .set-confirm-text {
   margin: 0;
   color: var(--text-2);

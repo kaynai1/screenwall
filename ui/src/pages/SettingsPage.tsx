@@ -82,6 +82,10 @@ const SECTIONS = [
   { key: "about", label: "关于", icon: Info },
 ] as const;
 
+/** Linux 服务器一键部署脚本（与官网「三步开始」同一条命令）。 */
+const DEPLOY_COMMAND =
+  "curl -fsSL -H 'Accept: application/vnd.github.raw' https://api.github.com/repos/kaynai1/screenwall/contents/scripts/deploy-server.sh | bash";
+
 /** 主题与动画偏好都只影响本机界面，存在 localStorage 里就够了。 */
 type SavedSettings = {
   allowControl: boolean;
@@ -152,6 +156,7 @@ export default function SettingsPage({
   const [serverUrl, setServerUrl] = useState(account.serverUrl);
   const [test, setTest] = useState<TestState>({ kind: "idle" });
   const [copied, setCopied] = useState(false);
+  const [deployCopied, setDeployCopied] = useState(false);
   const [logoutOpen, setLogoutOpen] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -210,6 +215,7 @@ export default function SettingsPage({
   const [caError, setCaError] = useState<string | null>(null);
 
   const copiedTimer = useRef<number | null>(null);
+  const deployTimer = useRef<number | null>(null);
   const loadSeq = useRef(0);
   // 配对码的绝对到期时间：倒计时只在页面活跃时跑，隐藏期间不累积误差。
   const pairingDeadlineRef = useRef(0);
@@ -638,6 +644,23 @@ export default function SettingsPage({
       }, 2000);
     } catch {
       notify("复制失败，请手动选择设备 ID", "error");
+    }
+  }
+
+  async function copyDeployCommand() {
+    try {
+      await navigator.clipboard.writeText(DEPLOY_COMMAND);
+      setDeployCopied(true);
+      notify("部署命令已复制", "success");
+      if (deployTimer.current !== null) {
+        window.clearTimeout(deployTimer.current);
+      }
+      deployTimer.current = window.setTimeout(() => {
+        setDeployCopied(false);
+        deployTimer.current = null;
+      }, 2000);
+    } catch {
+      notify("复制失败，请手动选择命令后复制", "error");
     }
   }
 
@@ -1477,6 +1500,30 @@ export default function SettingsPage({
                       </p>
                     </div>
                   )}
+                </div>
+              </section>
+
+              <section className="set-group" aria-labelledby="set-deploy">
+                <h3 className="set-group-title" id="set-deploy">
+                  服务器一键部署
+                </h3>
+                <p className="set-deploy-hint">
+                  一台全新的 Linux 服务器，SSH 登录后执行这一条；服务端和网页端一起装好，浏览器打开
+                  <code className="set-deploy-inline">http://你的IP:8787/app</code>
+                  就能用。
+                </p>
+                <div className="set-deploy-code">
+                  <pre>
+                    <code>{DEPLOY_COMMAND}</code>
+                  </pre>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm set-deploy-copy"
+                    onClick={() => void copyDeployCommand()}
+                  >
+                    {deployCopied ? <Check size={13} /> : <Copy size={13} />}
+                    {deployCopied ? "已复制" : "复制命令"}
+                  </button>
                 </div>
               </section>
 
