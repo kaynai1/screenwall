@@ -11,8 +11,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
-use screenwall_proto::cloud::{decode_tunnel_frame, TunnelKind};
+use screenwall_proto::cloud::{decode_tunnel_frame, encode_tunnel_frame, TunnelKind};
 use screenwall_proto::frame::{decode_frame, FrameCodec};
+use screenwall_proto::messages::{Message as ProtoMessage, VideoKeyframe};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -256,11 +257,15 @@ async fn handle_device_text(
             }
             // 设备接受会话，审计从此刻开始计时。
             state.start_session_audit(session_id, key).await;
+            // `videoAck` 告诉新版主控端：本服务器消费中转视频的 `video.ack`。
+            // 旧主控端会忽略这个字段；旧服务器不带它，新主控端就不回确认，
+            // 避免确认被转发给被控端后换来一串解析错误。
             let message = json!({
                 "t": "open.ok",
                 "request": session.request,
                 "session": session_id,
-                "deviceId": session.device_id
+                "deviceId": session.device_id,
+                "videoAck": true
             })
             .to_string();
             state.send_to_viewer(&session, WsOut::Text(message)).await;
@@ -444,12 +449,36 @@ async fn handle_device_binary(state: &Arc<AppState>, key: &str, data: Bytes) {
                                 .put_jpeg(data.clone(), frame.stream_id, frame.seq)
                         }
                         FrameCodec::H264 => {
-                            session.media.put_h264(
+                            let (dropped, need_keyframe) = session.media.put_h264(
                                 data.clone(),
                                 frame.stream_id,
                                 frame.seq,
                                 frame.is_keyframe(),
-                            )
+                            );
+                            if need_keyframe {
+                                // 队列覆盖了参考帧，主控端已经解不出后续画面。
+                                // 直接用这一帧的流号向被控端要一个关键帧；旧版
+                                // 被控端不认识时会被忽略，最多等 10 秒的周期帧。
+                                let request = ProtoMessage::VideoKeyframe(VideoKeyframe {
+                                    id: frame.stream_id,
+                                })
+                                .to_json();
+                                let tunnel = encode_tunnel_frame(
+                                    TunnelKind::Json,
+                                    header.session,
+                                    request.as_bytes(),
+                                );
+                                if !state
+                                    .send_to_device(
+                                        &session.device_key,
+                                        WsOut::Binary(tunnel.into()),
+                                    )
+                                    .await
+                                {
+                                    state.metrics.add_dropped();
+                                }
+                            }
+                            dropped
                         }
                         _ => !try_send_out(&session.viewer_tx, WsOut::Binary(data.clone())),
                     },

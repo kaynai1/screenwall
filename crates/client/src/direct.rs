@@ -1151,10 +1151,10 @@ where
         video_id: None,
         width: 0,
         height: 0,
-        // 与中转会话的默认订阅一致（1080p / 60 / Q65）。
+        // 与中转会话的默认订阅一致（2K / 60 / Q65）。
         // 30fps 拖动窗口会发顿；P2P/局域网直连的带宽比中转更宽裕，没有理由降帧。
         fps: 60,
-        max_width: 1920,
+        max_width: 2560,
         quality: 65,
         codec: screenwall_proto::VideoCodec::Mjpeg,
         display: 0,

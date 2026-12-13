@@ -611,12 +611,15 @@ const VIDEO_KBPS_FLOOR: u32 = 1_500;
 ///
 /// 自适应以它为上限，只临时往下调；用户配置了码率上限时一起取小。
 fn default_video_kbps(width: u32, fps: u16, cap: Option<u32>) -> u32 {
+    // 桌面画面里文字多、细节密，码率给低了文字边缘会糊成一片。这里按
+    // 「1080p60 12 Mbps、1440p60 20 Mbps、4K60 35 Mbps」给默认预算：
+    // 局域网直连和 P2P 完全吃得下，中转拥塞时自适应会先降码率再降分辨率。
     let base = match width {
-        w if w >= 3000 => 25_000u64,
-        w if w >= 2400 => 14_000,
-        w if w >= 1600 => 8_000,
-        w if w >= 1200 => 5_000,
-        _ => 3_000,
+        w if w >= 3000 => 35_000u64,
+        w if w >= 2400 => 20_000,
+        w if w >= 1600 => 12_000,
+        w if w >= 1200 => 7_000,
+        _ => 4_000,
     };
     let fps = if fps == 0 { 60 } else { fps.min(240) } as u64;
     let mut kbps = (base * fps / 60).max(2_000);
@@ -821,6 +824,10 @@ struct Shared {
     h264_decode: AtomicBool,
     /// 这次运行里 H.264 已经失败过（解码报错/被控端拒绝），不再尝试。
     h264_fallback: AtomicBool,
+    /// 当前服务器在 `open.ok` 里声明了会消费 `video.ack`（新版服务器才带
+    /// `videoAck: true`）。旧服务器会把它转给被控端、每帧回一条解析错误，
+    /// 所以没有这个声明就不发确认。
+    video_acks: AtomicBool,
     /// 断线自动重连的进度与取消信号。
     reconnect: StdMutex<Option<ReconnectGuard>>,
     /// 主控连接（到服务器的 WebSocket）断开时暂存的重连计划，
@@ -2653,11 +2660,12 @@ async fn start_control_impl(
         video_id: None,
         width: 0,
         height: 0,
-        // 初始订阅参数：1080p / 60 / Q65。
+        // 初始订阅参数：2K / 60 / Q65，与界面默认档一致。
         // `welcome` 到达后会按协商出的编码立即订阅一次。默认 60 而不是 30：
-        // 30fps 下拖动窗口会明显发顿，1080p 硬件编码带 60fps 没有压力。
+        // 30fps 下拖动窗口会明显发顿。宽度取 2K，1080p 屏不会被放大，
+        // 1440p / 4K 屏则不再先压到 1080p 再让主控端拉伸。
         fps: 60,
-        max_width: 1920,
+        max_width: 2560,
         quality: 65,
         codec: VideoCodec::Mjpeg,
         display: 0,
@@ -4378,7 +4386,15 @@ async fn adapt_loop(app: AppHandle, shared: Arc<Shared>) {
             let config = shared.config.read().await;
             bitrate_cap(&config, 0)
         };
-        let default_kbps = default_video_kbps(width, control.fps, configured_cap);
+        // 被控端按实际编码尺寸给默认码率：界面选的宽度只是上限，1080p
+        // 屏幕选 2K 也只会出 1080p。这里用 `video.sub.ok` 报回的实际宽度
+        // 对齐，否则自适应会按 2K 的预算去调一条 1080p 的流。
+        let encoded_width = if control.width > 0 {
+            control.width
+        } else {
+            width
+        };
+        let default_kbps = default_video_kbps(encoded_width, control.fps, configured_cap);
         let live_kbps = shared.video_kbps.load(Ordering::Relaxed);
         let bitrate_live = control.codec == VideoCodec::H264
             && control.video_id.is_some()
@@ -4897,12 +4913,26 @@ async fn test_server(shared: State<'_, Arc<Shared>>, url: String) -> Result<u64,
     Ok(started.elapsed().as_millis() as u64)
 }
 
+/// 构造不弹控制台窗口的系统命令。
+///
+/// `reg.exe`、`shutdown.exe` 这类控制台程序被 GUI 进程启动时，系统会先分配
+/// 一个控制台窗口；不隐藏的话，界面上就会闪过一个黑框。`CREATE_NO_WINDOW`
+/// 让系统根本不创建这个窗口。
+fn hidden_command(program: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new(program);
+    command
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null());
+    command
+}
+
 /// 是否已写入当前用户的启动项（HKCU\...\Run）。
 ///
 /// 走 `reg.exe` 子进程，放在阻塞线程池里调用：Tauri 的同步命令在 IPC
 /// 主线程上执行，启动一个子进程若被安全软件扫描，会把整个窗口卡住几秒。
 fn autostart_enabled() -> bool {
-    let output = std::process::Command::new("reg")
+    let output = hidden_command("reg")
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -4931,7 +4961,7 @@ fn set_autostart_blocking(enabled: bool) -> Result<bool, String> {
     if enabled {
         let exe = std::env::current_exe().map_err(|error| format!("定位程序失败: {error}"))?;
         let value = format!("\"{}\"", exe.display());
-        let status = std::process::Command::new("reg")
+        let status = hidden_command("reg")
             .args([
                 "add",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -4952,7 +4982,7 @@ fn set_autostart_blocking(enabled: bool) -> Result<bool, String> {
         if !autostart_enabled() {
             return Ok(false);
         }
-        let status = std::process::Command::new("reg")
+        let status = hidden_command("reg")
             .args([
                 "delete",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -5391,6 +5421,14 @@ async fn handle_view_text(app: &AppHandle, shared: &Arc<Shared>, text: &str) {
             }
         }
         "open.ok" => {
+            // 新版服务器会带 `videoAck: true`：它自己消费中转视频的确认，
+            // 不回给被控端。旧服务器没有这个字段，客户端就别回确认——
+            // 否则每条确认都会被转发给被控端，换来一串「消息解析失败」。
+            let video_ack = value
+                .get("videoAck")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            shared.video_acks.store(video_ack, Ordering::Relaxed);
             let request = value.get("request").and_then(Value::as_u64).unwrap_or(0) as u32;
             let session = value.get("session").and_then(Value::as_u64).unwrap_or(0) as u32;
             if request != 0 && session != 0 {
@@ -5650,13 +5688,14 @@ mod tests {
 
     #[test]
     fn live_bitrate_defaults_match_the_encoder() {
-        // 与采集端 `h264_bitrate` 同一口径：1080p60 8 Mbps、1080p30 4 Mbps。
-        assert_eq!(default_video_kbps(1920, 60, None), 8_000);
-        assert_eq!(default_video_kbps(1920, 30, None), 4_000);
-        assert_eq!(default_video_kbps(1280, 60, None), 5_000);
-        assert_eq!(default_video_kbps(3840, 60, None), 25_000);
+        // 与采集端 `h264_bitrate` 同一口径：1080p60 12 Mbps、1080p30 6 Mbps。
+        assert_eq!(default_video_kbps(1920, 60, None), 12_000);
+        assert_eq!(default_video_kbps(1920, 30, None), 6_000);
+        assert_eq!(default_video_kbps(1280, 60, None), 7_000);
+        assert_eq!(default_video_kbps(2560, 60, None), 20_000);
+        assert_eq!(default_video_kbps(3840, 60, None), 35_000);
         // 自动帧率（0）按 60 算；用户设了上限就以更小的为准。
-        assert_eq!(default_video_kbps(1920, 0, None), 8_000);
+        assert_eq!(default_video_kbps(1920, 0, None), 12_000);
         assert_eq!(default_video_kbps(1920, 60, Some(3_000)), 3_000);
         // 实时下调的码率与配置上限取更小，不会互相覆盖。
         let config = ClientConfig::default();
@@ -6325,6 +6364,19 @@ async fn handle_view_binary(app: &AppHandle, shared: &Arc<Shared>, data: &[u8]) 
                 payload.len() as u32,
                 Instant::now(),
             );
+            // 中转链路：每收到一帧就回一条 `video.ack`（与网页端同格式）。
+            // 服务器据此控制 H.264 的在途帧数；不回确认时它只能按固定队列
+            // 快发，拥塞后不得不丢掉参考帧，主控端要等最多 10 秒的周期
+            // 关键帧才能恢复画面。直连 / 打洞没有服务器这一层，不需要确认；
+            // 旧服务器不认识确认（open.ok 没声明 `videoAck`），同样不发。
+            if control.direct_link.is_none() && shared.video_acks.load(Ordering::Relaxed) {
+                if let Some(out) = shared.view_tx.read().await.clone() {
+                    let ack = format!(r#"{{"t":"video.ack","seq":{}}}"#, frame.seq);
+                    let tunnel =
+                        encode_tunnel_frame(TunnelKind::Json, header.session, ack.as_bytes());
+                    let _ = out.send(ViewOut::Binary(tunnel));
+                }
+            }
             // 控制页被切走（保活在 DOM 里但不可见）时不往 WebView 送帧：
             // 4K MJPEG 的 base64 编码和事件解析都在主线程上，隐藏页面继续
             // 收帧会让整窗点击卡上好几秒。统计照常累加，回页后立刻恢复。
@@ -7038,6 +7090,7 @@ fn main() {
         server_version: StdMutex::new(None),
         h264_decode: AtomicBool::new(false),
         h264_fallback: AtomicBool::new(false),
+        video_acks: AtomicBool::new(false),
         reconnect: StdMutex::new(None),
         pending_resume: StdMutex::new(None),
         control_wanted: AtomicBool::new(false),

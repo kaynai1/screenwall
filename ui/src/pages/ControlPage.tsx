@@ -139,12 +139,14 @@ let controlTokenSeq = Date.now();
 /**
  * 与 client 端 start_control 的默认订阅保持一致。
  *
- * 默认 60：30fps 下拖动窗口、滚动页面会明显发顿，1080p 的硬件编码器
- * 完全带得动 60fps（8 Mbps），没必要把默认档压在半帧率。
+ * 默认 60：30fps 下拖动窗口、滚动页面会明显发顿，硬件编码器完全带得动。
+ * 默认宽度取 2K：1080p 屏幕仍然按 1080p 出图（不会放大），1440p / 4K 屏幕
+ * 则不再先把桌面压到 1080p 再让主控端放大，文字明显更锐利；带宽不够时
+ * 自适应会先降码率、再降分辨率。
  */
 const DEFAULT_STREAM_OPTIONS: StreamQuality = {
   fps: 60,
-  maxWidth: 1920,
+  maxWidth: 2560,
   quality: 65,
   display: 0,
 };
@@ -168,8 +170,8 @@ const FPS_OPTIONS = [0, 10, 15, 30, 60, 90, 120, 144];
  * 那个索引可能根本不存在，所以每次新会话都从主屏开始。
  */
 const STREAM_OPTIONS_KEY = "screenwall.stream-options";
-/// 偏好结构版本：v2 起默认帧率从 30 提到 60。
-const STREAM_OPTIONS_VERSION = 2;
+/// 偏好结构版本：v2 起默认帧率从 30 提到 60；v3 起默认宽度从 1080p 提到 2K。
+const STREAM_OPTIONS_VERSION = 3;
 
 function readStreamOptions(): StreamQuality {
   try {
@@ -192,9 +194,14 @@ function readStreamOptions(): StreamQuality {
           : saved.fps === 30
             ? 60
             : (saved.fps as number);
+      // v2 及以前默认是 1080p；跟着新默认升到 2K。用户手选过的其他档位保留。
+      const maxWidth =
+        (saved.v ?? 0) < 3 && saved.maxWidth === 1920
+          ? DEFAULT_STREAM_OPTIONS.maxWidth
+          : (saved.maxWidth as number);
       return {
         fps,
-        maxWidth: saved.maxWidth as number,
+        maxWidth,
         quality: saved.quality as number,
         display: 0,
       };
@@ -1267,6 +1274,9 @@ function ControlPage({
       if (canvas) {
         drawToScreen(frame, frame.displayWidth, frame.displayHeight);
       }
+      // 解出一帧就清零：`errors` 统计的是「连续」失败。链路上偶发丢帧、
+      // 解码器重建一次是正常的，不该攒够 3 次就把整场会话永久降成 MJPEG。
+      h264Ref.current.errors = 0;
       frame.close();
       if (!hasFrameRef.current) {
         hasFrameRef.current = true;
@@ -1760,7 +1770,7 @@ function ControlPage({
         void getRemoteVolume(clientToken).catch(() => {});
       }
       setPhase((current) => (current === "connecting" ? "waiting" : current));
-      // 新会话在后端按默认档（1080p / 60 / 均衡）起订阅，这里补推用户上次
+      // 新会话在后端按默认档（2K / 60 / 均衡）起订阅，这里补推用户上次
       // 选的档位；否则界面显示「4K」而实际画面还是 1080p。
       // 显示器一律回到主屏：记住的索引属于上次那台机器，换设备后可能不存在。
       const wanted: StreamQuality = { ...streamOptionsRef.current, display: 0 };
@@ -1777,7 +1787,7 @@ function ControlPage({
           // 推不上去就回到默认档，宁可界面朴素也不要显示的档位与实际不符。
           streamOptionsRef.current = DEFAULT_STREAM_OPTIONS;
           setStreamOptionsState(DEFAULT_STREAM_OPTIONS);
-          notify("恢复上次的画质设置失败，已回到默认 1080p", "error");
+          notify("恢复上次的画质设置失败，已回到默认 2K", "error");
         });
       }
       guardTimer = window.setTimeout(() => {

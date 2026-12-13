@@ -17,9 +17,13 @@
 //! 驱动包是第三方组件（Amyuni Technologies，允许再分发但要求保留声明、首次
 //! 使用会弹一次广告页），见 `third_party/usbmmidd_v2/NOTICE.md`。
 
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// 不弹控制台窗口。
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 进程级开关。设置页切换后立即生效，不必重启被控端。
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -374,6 +378,8 @@ fn run_installer(dir: &Path, exe: &Path, args: &[&str]) -> Result<(), String> {
     let output = std::process::Command::new(exe)
         .args(args)
         .current_dir(dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| format!("启动 deviceinstaller 失败: {error}"))?;
     if output.status.success() {
@@ -453,6 +459,8 @@ fn write_install_marker() {
             "/f",
             "/reg:64",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
         .status();
     match status {
         Ok(status) if status.success() => {}

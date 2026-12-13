@@ -25,7 +25,11 @@ impl VideoOutbox {
     }
 
     /// 放入最新一帧；上一帧还没发出去就被覆盖（拥塞时宁可丢帧也不排队）。
-    pub fn put(&self, message: WsMessage) {
+    ///
+    /// 返回是否覆盖了旧帧。H.264 的帧互相参考，被覆盖的那帧如果已经
+    /// 编码但没送到主控端，后面所有帧都会解不出来；调用方据此让编码器
+    /// 尽快补一个关键帧。
+    pub fn put(&self, message: WsMessage) -> bool {
         let replaced = {
             let mut slot = self.slot.lock().unwrap_or_else(|error| error.into_inner());
             slot.replace(message).is_some()
@@ -34,6 +38,7 @@ impl VideoOutbox {
             tracing::debug!("视频帧拥塞，覆盖尚未发出的旧帧");
         }
         self.notify.notify_one();
+        replaced
     }
 
     /// 等下一帧。返回的永远是当前最新的一帧。

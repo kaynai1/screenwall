@@ -1256,8 +1256,17 @@ async fn session_task(
                                 // 编码器创建失败时，编码线程会自己回退 MJPEG；
                                 // 这里只按主控端选择的编码回报 `video.sub.ok`。
                                 let codec = sub.codec;
-                                let (handle, ready) =
-                                    capture::spawn(id, options, codec, move |frame| {
+                                // 第一帧必须是关键帧，之后会话线程和帧回调都能请求。
+                                let keyframe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                                let keyframe_sink = keyframe.clone();
+                                let last_keyframe_request =
+                                    std::cell::Cell::new(None::<std::time::Instant>);
+                                let (handle, ready) = capture::spawn(
+                                    id,
+                                    options,
+                                    codec,
+                                    keyframe,
+                                    move |frame| {
                                         let bytes = frame.len();
                                         let tunnel = encode_tunnel_frame(
                                             TunnelKind::Binary,
@@ -1265,9 +1274,32 @@ async fn session_task(
                                             &frame,
                                         );
                                         // 写任务慢时覆盖旧帧，不往内存里堆整帧。
-                                        video_out.put(WsMessage::Binary(tunnel.into()));
+                                        let replaced = video_out.put(WsMessage::Binary(tunnel.into()));
+                                        if replaced {
+                                            // 被覆盖的如果是参考帧，后续 P 帧都解不出来；
+                                            // 新帧本身就是关键帧时可以直接从它恢复，不必再要。
+                                            let incoming_keyframe =
+                                                screenwall_proto::frame::decode_frame(&frame)
+                                                    .ok()
+                                                    .is_some_and(|(header, _)| header.is_keyframe());
+                                            // 让编码器补一个关键帧；500ms 限频，避免
+                                            // 拥塞时每帧都变成关键帧、反而把链路堵得更死。
+                                            let now = std::time::Instant::now();
+                                            let due = last_keyframe_request.get().is_none_or(|at| {
+                                                now.duration_since(at)
+                                                    >= std::time::Duration::from_millis(500)
+                                            });
+                                            if !incoming_keyframe && due {
+                                                last_keyframe_request.set(Some(now));
+                                                keyframe_sink.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                            }
+                                        }
                                         video_traffic.add(bytes);
-                                    });
+                                    },
+                                );
 
                                 let started = tokio::time::timeout(
                                     Duration::from_secs(3),

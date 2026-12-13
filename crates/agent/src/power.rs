@@ -5,12 +5,19 @@
 
 use anyhow::{Context, Result};
 use screenwall_proto::PowerAction;
+use std::os::windows::process::CommandExt;
 use std::process::Command;
+
+/// 不弹控制台窗口。
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 安排一次重启 / 关机。`shutdown.exe` 成功启动即返回 Ok。
 pub fn schedule(action: PowerAction) -> Result<()> {
+    // 被控端是 GUI 进程，直接 spawn 控制台程序会闪一个黑框。
     Command::new("shutdown")
         .args(args(action))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
         .spawn()
         .context("启动 shutdown.exe 失败")?;
     Ok(())

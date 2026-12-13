@@ -374,17 +374,20 @@ pub type SpawnedCapture = (CaptureHandle, oneshot::Receiver<ReadySize>);
 ///
 /// 返回句柄和一个 `ready` 通道：线程创建采集后端后回传实际输出尺寸，
 /// 尺寸收集失败时回传错误字符串。
+///
+/// `keyframe` 由调用方持有：置 true 后下一帧编码成关键帧。传进来的初值
+/// 必须是 true（第一帧是主控端唯一能直接解码的帧）；会话线程和帧回调
+/// 都能用它请求补关键帧。
 pub fn spawn(
     stream_id: u16,
     options: CaptureOptions,
     codec: VideoCodec,
+    keyframe: Arc<AtomicBool>,
     sink: impl Fn(Vec<u8>) + Send + 'static,
 ) -> SpawnedCapture {
     let options = options.normalized();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
-    // 未消费的请求保留到下一次编码，所以起始为 true：第一帧必须是关键帧。
-    let keyframe = Arc::new(AtomicBool::new(true));
     let thread_keyframe = Arc::clone(&keyframe);
     let bitrate = Arc::new(AtomicU32::new(0));
     let thread_bitrate = Arc::clone(&bitrate);
@@ -782,6 +785,11 @@ fn encode_loop(
 /// 静止画面下关键帧本身也很小。
 const H264_KEYFRAME_INTERVAL: Duration = Duration::from_secs(10);
 
+/// 显式关键帧请求之间的最短间隔。服务器丢参考帧时会连着要关键帧，
+/// 300ms 一个足够恢复画面；再密只会把码率全花在 IDR 上、让画面更糊。
+/// 落在间隔内的请求不会丢，会留到间隔过去后的下一帧再生效。
+const H264_MIN_KEYFRAME_REQUEST: Duration = Duration::from_millis(300);
+
 /// H.264 流水线深度：编码器手里最多同时有两帧 —— 一帧还在 GPU 上编、
 /// 一帧刚提交。下一帧的 BGRA→NV12 转换由此盖住上一帧的编码时间
 /// （4K 每帧省下约 9ms）。再深没有收益：MFT 的输入槽只有一两个，
@@ -1025,8 +1033,16 @@ impl H264Loop<'_> {
             );
         }
 
+        let requested = self.keyframe.swap(false, Ordering::Relaxed);
+        let too_soon = self
+            .last_keyframe
+            .is_some_and(|at| at.elapsed() < H264_MIN_KEYFRAME_REQUEST);
+        if requested && too_soon {
+            // 请求留到下一帧：既不在拥塞时连发 IDR，也不会把恢复请求弄丢。
+            self.keyframe.store(true, Ordering::Relaxed);
+        }
         let force = fresh
-            || self.keyframe.swap(false, Ordering::Relaxed)
+            || (requested && !too_soon)
             || self
                 .last_keyframe
                 .is_none_or(|at| at.elapsed() >= H264_KEYFRAME_INTERVAL);
@@ -1103,15 +1119,16 @@ fn encoder_fps(options: &CaptureOptions) -> u32 {
 
 /// H.264 的目标码率（kbps）。
 ///
-/// H.264 的压缩效率远高于 MJPEG，1080p60 给 8 Mbps、4K60 给 25 Mbps 就能有
-/// 很好的文字清晰度。有码率上限时再与单帧预算取小，保证关键帧不超隧道上限。
+/// 桌面内容文字多，码率给低了字边会糊。默认按 1080p60 12 Mbps、
+/// 1440p60 20 Mbps、4K60 35 Mbps 给；有码率上限时再与单帧预算取小，
+/// 保证关键帧不超隧道上限。
 fn h264_bitrate(options: &CaptureOptions, width: u32, _height: u32, fps: u32) -> u32 {
     let base = match width {
-        w if w >= 3000 => 25_000u64,
-        w if w >= 2400 => 14_000,
-        w if w >= 1600 => 8_000,
-        w if w >= 1200 => 5_000,
-        _ => 3_000,
+        w if w >= 3000 => 35_000u64,
+        w if w >= 2400 => 20_000,
+        w if w >= 1600 => 12_000,
+        w if w >= 1200 => 7_000,
+        _ => 4_000,
     };
     let fps = u64::from(fps.clamp(1, 240));
     let mut kbps = (base * fps / 60).max(2_000);
@@ -2235,7 +2252,7 @@ mod tests {
 
     #[test]
     fn h264_bitrate_converts_kbps_to_bps() {
-        // 1080p30 不限码率：基准 8000 kbps × 30/60 = 4000 kbps。
+        // 1080p30 不限码率：基准 12000 kbps × 30/60 = 6000 kbps。
         let options = CaptureOptions {
             fps: 30,
             max_width: 1920,
@@ -2245,9 +2262,9 @@ mod tests {
             max_bitrate: None,
         }
         .normalized();
-        assert_eq!(h264_bitrate(&options, 1920, 1080, 30), 4000);
+        assert_eq!(h264_bitrate(&options, 1920, 1080, 30), 6000);
         // 编码器接口要 bps：换错单位会被 `Encoder::new` 钳成 500 kbps。
-        assert_eq!(h264_bitrate_bps(&options, 1920, 1080, 30), 4_000_000);
+        assert_eq!(h264_bitrate_bps(&options, 1920, 1080, 30), 6_000_000);
         // 手动码率上限同样按 kbps 传入、按 bps 输出（单帧预算再打九折，
         // 所以落在 1.5–2.0 Mbps 之间）。
         let capped = CaptureOptions {

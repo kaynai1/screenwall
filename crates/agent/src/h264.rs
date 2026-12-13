@@ -26,12 +26,12 @@ use windows::core::{Error as WinError, Interface, GUID};
 use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMaxBitRate,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
-    CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFActivate, IMFAttributes,
-    IMFMediaEventGenerator, IMFMediaType, IMFTransform, METransformDrainComplete,
-    METransformHaveOutput, METransformNeedInput, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI,
+    IMFActivate, IMFAttributes, IMFMediaEventGenerator, IMFMediaType, IMFTransform,
+    METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
     MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
     MFVideoTransferMatrix_BT709, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
@@ -609,6 +609,10 @@ unsafe fn build(
             bitrate.saturating_mul(3) / 2,
         );
         set_u32(codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+        // 硬件编码器默认常偏向速度档（给游戏直播用）。远程桌面是静态
+        // 文字画面，往质量侧调一点，同码率下文字边缘更锐利；不支持的
+        // 编码器会忽略这个参数。
+        set_u32(codec, &CODECAPI_AVEncCommonQualityVsSpeed, 70);
         set_bool(codec, &CODECAPI_AVEncCommonLowLatency, true);
         set_bool(codec, &CODECAPI_AVEncH264CABACEnable, true);
     }

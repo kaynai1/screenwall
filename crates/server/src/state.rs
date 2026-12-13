@@ -93,7 +93,9 @@ const PENDING_MAX_AGE: f64 = 6.0;
 /// 延迟低就多发几帧把带宽跑满，延迟高了就少发几帧把队列排空。
 const WINDOW_START: f64 = 2.0;
 const WINDOW_MIN: f64 = 1.0;
-const WINDOW_MAX: f64 = 8.0;
+/// 8 帧在高延迟链路上会成为帧率上限（200ms RTT 只有 40fps）；提到 16 帧后
+/// 同一条链路能跑满 60fps，排队延迟仍由下面的「发送→确认」耗时控制住。
+const WINDOW_MAX: f64 = 16.0;
 /// 排队延迟（当前往返减去这条链路的基线往返）超过这个值就收窗口。
 const WINDOW_SLOW_DELAY: f64 = 0.6;
 /// 排队延迟低于这个值说明链路还有余量，可以加窗口。
@@ -192,8 +194,14 @@ impl MediaSlot {
         dropped
     }
 
-    /// 投放一帧 H.264。返回是否丢了帧（需要主控端等关键帧）。
-    pub fn put_h264(&self, data: Bytes, stream: u16, seq: u32, keyframe: bool) -> bool {
+    /// 投放一帧 H.264。
+    ///
+    /// 返回 `(dropped, need_keyframe)`：`dropped` 表示有帧没进队列（计入
+    /// 丢弃指标）；`need_keyframe` 表示刚刚因为覆盖了参考帧而进入「等关键帧」
+    /// 状态，调用方应该让被控端马上补一个关键帧，否则主控端要等到周期
+    /// 关键帧（最长 10 秒）才能恢复画面。已经在等关键帧时重复丢帧不再重复
+    /// 请求，避免拥塞时把请求刷屏。
+    pub fn put_h264(&self, data: Bytes, stream: u16, seq: u32, keyframe: bool) -> (bool, bool) {
         let (dropped, queued) = {
             let mut queue = self.lock();
             queue.switch_stream(stream);
@@ -201,7 +209,7 @@ impl MediaSlot {
             let mut dropped = false;
             if queue.wait_keyframe {
                 if !keyframe {
-                    return true;
+                    return (true, false);
                 }
                 queue.wait_keyframe = false;
                 queue.h264.clear();
@@ -210,7 +218,7 @@ impl MediaSlot {
                 dropped = true;
                 if !keyframe {
                     queue.wait_keyframe = true;
-                    return true;
+                    return (true, true);
                 }
             }
             queue.h264.push_back(frame);
@@ -219,7 +227,7 @@ impl MediaSlot {
         if queued {
             self.wake.notify_one();
         }
-        dropped
+        (dropped, false)
     }
 
     /// 等新帧或确认；写线程用它代替固定 5ms 轮询。
@@ -1014,5 +1022,52 @@ impl AppState {
         for tx in targets {
             try_send_out(&tx, WsOut::Close);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(value: u8) -> Bytes {
+        Bytes::from(vec![value])
+    }
+
+    #[test]
+    fn h264_overflow_asks_for_one_keyframe() {
+        let slot = MediaSlot::default();
+        for seq in 0..H264_MAX_QUEUED as u32 {
+            assert_eq!(
+                slot.put_h264(frame(seq as u8), 7, seq, false),
+                (false, false)
+            );
+        }
+        // 队列满后丢的是参考帧：进入等关键帧并请求一次。
+        assert_eq!(
+            slot.put_h264(frame(9), 7, H264_MAX_QUEUED as u32, false),
+            (true, true)
+        );
+        // 已经在等关键帧：之后的 P 帧继续丢，但不再重复请求。
+        assert_eq!(slot.put_h264(frame(10), 7, 99, false), (true, false));
+        // 关键帧到达：恢复排队，不需要再请求。
+        assert_eq!(slot.put_h264(frame(11), 7, 100, true), (false, false));
+        assert_eq!(slot.take(), Some(frame(11)));
+    }
+
+    #[test]
+    fn h264_overflow_on_keyframe_does_not_request_another() {
+        let slot = MediaSlot::default();
+        for seq in 0..H264_MAX_QUEUED as u32 {
+            assert_eq!(
+                slot.put_h264(frame(seq as u8), 3, seq, false),
+                (false, false)
+            );
+        }
+        // 自己就是关键帧：旧队列可以安全丢掉，直接以它恢复。
+        assert_eq!(
+            slot.put_h264(frame(42), 3, H264_MAX_QUEUED as u32, true),
+            (true, false)
+        );
+        assert_eq!(slot.take(), Some(frame(42)));
     }
 }
