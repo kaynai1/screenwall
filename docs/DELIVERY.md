@@ -496,3 +496,20 @@
 | P2P 失败原因 | 打洞失败仍静默回退中转，但 `ControlInfo` 新增 `p2pNote`：超时、被拒绝、缺少打洞地址或凭据、套接字错误等具体原因显示在控制页连接信息下方，便于判断是网络还是对端问题 |
 | 移除服务器管理 | 删除「管理 → 服务器管理」入口、`ServerPage`、`panels.rs` sidecar 生命周期、`kaypanel.exe` 打包资源与 `third_party/kaypanel/` vendor、Go 构建脚本及 CI 中的 Go 步骤；客户端不再带 KayPanel，安装包不再需要 Go 工具链 |
 | 设置页卡顿 | Tauri 的同步命令在 IPC 主线程上执行。`get_autostart` / `set_autostart`（拉起 `reg.exe`）、`open_external`（ShellExecute 浏览器）、`open_log_dir` / `export_diagnostics` / `get_log_info` / `install_update`（ShellExecute + UAC）改为 `async` + `spawn_blocking`，子进程/磁盘操作不再顶住窗口；`update.ts` 缓存 `getVersion` 结果，设置页首帧直接显示版本号 |
+
+## v0.2.26（2026-12-13）：整体审查修复与热路径优化
+
+| 项目 | 内容 |
+| --- | --- |
+| 被控端视频队列 | `crates/agent` 新增 `VideoOutbox` 单槽出站队列：编码线程只放最新帧，写任务慢时覆盖旧帧而不是堆进无界通道；控制/音频消息仍走原队列不丢。`cloud.rs` / `direct.rs` / `webrtc_host.rs` 的 writer 改为 `select!` 等待普通消息或新帧 |
+| 服务器连接健壮性 | `tls.rs` 的 `TlsListener` 改为内部 accept 任务 + 每连接独立握手任务（10s 超时、256 并发信号量、有界完成队列），握手不再占住 accept；新增 `NoDelayListener` 给明文连接统一 `TCP_NODELAY`；`PeerAddr` 同时实现 TcpListener / TlsListener / NoDelayListener 三种 `Connected` |
+| WebSocket 背压 | `ws.rs` 出站通道改为有界（`WS_QUEUE_CAPACITY=256`），批量转发用 `try_send_out`，慢客户端满队列时丢帧并计入 metrics；首帧 ready/devices 仍 `await` 保证送达；`MediaSlot` 新增 `Notify`，writer 不再 5ms 轮询 |
+| 审计与数据库 | `start_session_audit` 改为锁内检查/标记、锁外写库、回锁写 `audit_id`；会话删除时补结束记录。`db.rs` 增加审计主控/被控索引、`busy_timeout=5000`、`synchronous=NORMAL`；新增 `devices_by_local_id` 查询 |
+| 限流器 | `LoginLimiter` / `RateLimiter` 的全表清理改为每 30 秒最多一次；登录锁定期过期后再次失败从零计数，避免「一次失败立刻再锁 60 秒」 |
+| 下载块顺序写 | 客户端 `files.rs` 的下载块队列改为 `DownloadJob::{Chunk, Flush}`：`file.done` / `file.complete` / `file.cancel` 前插入 Flush 屏障，确保哈希校验与取消看到完整文件；队列满时 `send().await` 反压读循环，不再丢块 |
+| 客户端主线程 | 续传前缀哈希、截图保存、CA 证书加载改走 `spawn_blocking`；`ControlSession.displays` 改 `Arc<Vec<_>>`，发输入不再整份克隆会话；MJPEG data URL 用预分配字符串拼接 |
+| 屏幕墙 / 群控帧分发 | 新增 `ui/src/liveFrames.ts`：模块级只订阅一次 Tauri 帧事件，按 deviceId / token 缓存并只通知对应卡片；`WallPage` / `GroupPage` 删除整页 `frames` state，卡片用 `useWallFrame` / `useGroupFrame` 局部更新；页面隐藏（保活切页 / 最小化托盘）时停预览，恢复后重开 |
+| 文件页 | 下载/目录进度 120ms 合并发布，显示顺序仅结构变化时重排；`FileEntryRow` / `HistoryRow` / `DownloadTaskCard` memo + 稳定回调；传输记录上限 200；行加 `content-visibility: auto`；SHA256 移入 `shaWorker.ts`（4 MiB 分片、不可用时主线程分片让帧） |
+| 控制页 | 建连 effect 以 `active` 门控，中转路径先 `getControlInfo()` 复用同设备会话，修复「控制→屏幕墙→同一设备不重连」；隐藏页停质量轮询/统计；H.264 直接画 `VideoFrame` 到可见画布（离屏仅 500ms 快照一次）；鼠标坐标用缓存 rect 在 rAF 换算；全屏工具条拖动 rAF 直写样式、松手才持久化 |
+| 保活页重渲染 | `App.tsx` 回调 `useCallback`、`common` `useMemo`，`WallPage` / `GroupPage` / `FilesPage` 调用处包 `memo`，`ControlPage` 导出 `memo`；toast 与页面切换不再带动隐藏页重渲染 |
+| 设置 / 审计 / 手柄 | 配对码倒计时按绝对到期时间锚定，仅活跃时每秒刷新；审计页进行中时钟仅活跃时运行，回到页面刷新数据；手柄诊断轮询 100ms→250ms 并按 JSON 快照去重 |
