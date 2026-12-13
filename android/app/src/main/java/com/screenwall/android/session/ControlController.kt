@@ -42,7 +42,8 @@ enum class Link { Relay, P2p }
 
 data class StreamOptions(
     val maxWidth: Int = 1920,
-    val fps: Int = 30,
+    /** 默认 60：30fps 下拖动窗口、滚动页面会明显发顿，手机硬解 1080p60 没有压力。 */
+    val fps: Int = 60,
     val quality: Int = 65,
     val preferH264: Boolean = true,
 )
@@ -104,6 +105,10 @@ class ControlController(
             stats.value = stats.value.copy(width = width, height = height)
         },
         onError = { onH264Broken() },
+        onKeyframeNeeded = {
+            val id = subId
+            if (id != 0) viewer.sendSession(JSONObject().put("t", "video.keyframe").put("id", id))
+        },
     )
     private val audio = AudioPlayer { message -> notice(message) }
 
@@ -362,13 +367,23 @@ class ControlController(
     fun updateOptions(next: StreamOptions) {
         options.value = next
         prefs.saveStreamOptions(next)
+        resetAutoTo(next)
+        applyStream(next)
+    }
+
+    /** H.264 不可用时的 MJPEG 回退参数：JPEG 每帧都大，2K60 会拖垮采集端。 */
+    private fun mjpegOptions(current: StreamOptions): StreamOptions {
+        val fps = if (current.fps == 0) 30 else minOf(current.fps, 30)
+        return current.copy(preferH264 = false, fps = fps, maxWidth = minOf(current.maxWidth, 1920))
+    }
+
+    private fun resetAutoTo(next: StreamOptions) {
         auto = AutoTune(
             baseQuality = next.quality,
             baseWidth = next.maxWidth,
             quality = next.quality,
             width = next.maxWidth,
         )
-        applyStream(next)
     }
 
     fun setInputMode(mode: InputMode) {
@@ -575,12 +590,15 @@ class ControlController(
                     code == 4104 && subId == 0 -> {
                         if (link.value == Link.P2p) {
                             // 直连轨道只有 H.264，编不出来就只能回中继走 MJPEG。
-                            options.value = options.value.copy(preferH264 = false)
+                            val next = mjpegOptions(options.value)
+                            options.value = next
+                            resetAutoTo(next)
                             fallbackToRelay("这台设备不支持 H.264 编码，已切回中转")
                         } else if (options.value.preferH264) {
                             // 只在本会话里降级，不改用户偏好：被控端升级后下次会话还能再试。
-                            val next = options.value.copy(preferH264 = false)
+                            val next = mjpegOptions(options.value)
                             options.value = next
+                            resetAutoTo(next)
                             notice("H.264 不可用，已切回 MJPEG")
                             sendSubscribe(next)
                         } else {
@@ -638,8 +656,9 @@ class ControlController(
             if (disposed) return@launch
             notice("H.264 解码失败，已切回 MJPEG")
             // 同样只影响本次会话，下次还是先试 H.264。
-            val next = options.value.copy(preferH264 = false)
+            val next = mjpegOptions(options.value)
             options.value = next
+            resetAutoTo(next)
             sendSubscribe(next)
         }
     }

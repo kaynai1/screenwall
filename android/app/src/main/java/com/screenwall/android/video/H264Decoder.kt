@@ -16,6 +16,8 @@ import java.nio.ByteBuffer
 class H264Decoder(
     private val onFrameSize: (width: Int, height: Int) -> Unit,
     private val onError: () -> Unit,
+    /** 丢帧/解码器重建时请被控端立刻补一个 IDR。 */
+    private val onKeyframeNeeded: () -> Unit,
 ) {
     private val lock = Object()
     private val queue = ArrayDeque<MediaFrame>()
@@ -33,6 +35,14 @@ class H264Decoder(
     private var codec: MediaCodec? = null
     private var frames = 0
     private var lastSample = System.nanoTime()
+    /** 连续解码失败次数；正常解出一帧就清零。解码线程与界面线程都会读写。 */
+    @Volatile
+    private var errors = 0
+    @Volatile
+    private var lastKeyframeRequest = 0L
+    /** 丢过参考帧后暂停解码，等下一个 IDR 再继续，避免把花屏画出来。 */
+    @Volatile
+    private var waitForIdr = false
 
     fun start() {
         synchronized(lock) {
@@ -72,19 +82,28 @@ class H264Decoder(
 
     fun push(frame: MediaFrame) {
         if (broken) return
+        // 已经在等 IDR 了：中间的 P 帧没有参考，直接丢，别占队列。
+        if (waitForIdr && !frame.isKeyframe) return
+        var dropped = false
         synchronized(lock) {
             if (queue.size >= 6) {
-                // 丢掉最旧的非关键帧，保持低延迟。
+                // 丢掉最旧的非关键帧，保持低延迟。丢掉的帧是后面 P 帧的参考，
+                // 画面会出现花块，直到下一个 IDR 才恢复 —— 顺手补一个关键帧。
                 val iterator = queue.iterator()
                 while (iterator.hasNext()) {
                     if (!iterator.next().isKeyframe) {
                         iterator.remove()
+                        dropped = true
                         break
                     }
                 }
             }
             queue.addLast(frame)
             lock.notifyAll()
+        }
+        if (dropped) {
+            waitForIdr = true
+            requestKeyframe()
         }
     }
 
@@ -94,6 +113,8 @@ class H264Decoder(
             queue.clear()
             surfaceVersion += 1
             broken = false
+            errors = 0
+            waitForIdr = false
             lock.notifyAll()
         }
     }
@@ -155,8 +176,19 @@ class H264Decoder(
     }
 
     private fun feed(frame: MediaFrame) {
+        if (waitForIdr) {
+            if (!frame.isKeyframe) {
+                requestKeyframe()
+                return
+            }
+            waitForIdr = false
+        }
         val decoder = codec ?: run {
-            if (!frame.isKeyframe) return
+            if (!frame.isKeyframe) {
+                // 还在等关键帧（首帧被丢/解码器刚重建）：一秒最多催一次。
+                requestKeyframe()
+                return
+            }
             createCodec(frame) ?: return
         }
         val index = try {
@@ -212,6 +244,8 @@ class H264Decoder(
                     index >= 0 -> {
                         decoder.releaseOutputBuffer(index, true)
                         frames += 1
+                        // 解出一帧就清零：`errors` 统计的是「连续」失败。
+                        errors = 0
                     }
                     index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val format = decoder.outputFormat
@@ -228,12 +262,29 @@ class H264Decoder(
         }
     }
 
+    /**
+     * 解码器报错：重建解码器、请被控端补关键帧再试。只有连续 3 次失败
+     * （中间没有成功解出任何一帧）才回退 MJPEG —— 否则一次偶发错误
+     * 就会让整场会话永久降成 MJPEG。
+     */
     private fun fail(error: Throwable) {
         if (broken) return
-        broken = true
         synchronized(lock) { queue.clear() }
         releaseCodec()
-        onError()
+        errors += 1
+        if (errors >= 3) {
+            broken = true
+            onError()
+            return
+        }
+        requestKeyframe()
+    }
+
+    private fun requestKeyframe() {
+        val now = System.nanoTime()
+        if (now - lastKeyframeRequest < KEYFRAME_REQUEST_NS) return
+        lastKeyframeRequest = now
+        onKeyframeNeeded()
     }
 
     private fun releaseCodec() {
@@ -244,6 +295,8 @@ class H264Decoder(
     }
 
     companion object {
+        private const val KEYFRAME_REQUEST_NS = 1_000_000_000L
+
         /** 从 Annex-B 里取 SPS 与 PPS（各自带 4 字节起始码）。 */
         fun extractCsd(data: ByteArray): Pair<ByteArray, ByteArray>? {
             var sps: ByteArray? = null

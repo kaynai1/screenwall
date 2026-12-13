@@ -24,11 +24,25 @@ export class VideoRenderer {
   private decoderCodec = "";
   private h264Broken = false;
   private waitingKeyframe = true;
+  /** 连续解码失败次数；解出一帧就清零。 */
+  private errors = 0;
+  /** 上次在被控端补关键帧的时间（`performance.now()`）。 */
+  private lastKeyframeRequest = 0;
 
   /** 画布尺寸变化（用于 UI 调整宽高比）。 */
   onSize: ((width: number, height: number) => void) | null = null;
   /** H.264 解不了时通知外层回退 MJPEG。 */
   onH264Unavailable: (() => void) | null = null;
+  /** 丢关键帧 / 解码器重建时请被控端立刻补一个 IDR。 */
+  onKeyframeNeeded: (() => void) | null = null;
+
+  /** 请被控端补一个 IDR；一秒最多一次，避免丢帧时刷屏。 */
+  requestKeyframe(): void {
+    const now = performance.now();
+    if (now - this.lastKeyframeRequest < 1000) return;
+    this.lastKeyframeRequest = now;
+    this.onKeyframeNeeded?.();
+  }
 
   attach(canvas: HTMLCanvasElement): void {
     this.canvas = canvas;
@@ -69,6 +83,13 @@ export class VideoRenderer {
 
   reset(): void {
     this.pendingJpeg = null;
+    this.closeDecoder();
+    this.decoderCodec = "";
+    this.waitingKeyframe = true;
+    this.errors = 0;
+  }
+
+  private closeDecoder(): void {
     if (this.decoder) {
       try {
         this.decoder.close();
@@ -77,8 +98,6 @@ export class VideoRenderer {
       }
       this.decoder = null;
     }
-    this.decoderCodec = "";
-    this.waitingKeyframe = true;
   }
 
   private async pumpJpeg(): Promise<void> {
@@ -132,12 +151,15 @@ export class VideoRenderer {
           output: (videoFrame) => {
             try {
               this.draw(videoFrame, videoFrame.displayWidth, videoFrame.displayHeight);
+              // 解出一帧就清零：`errors` 统计的是「连续」失败。偶发丢帧、
+              // 解码器重建一次是正常的，不该攒够 3 次就把整场会话降成 MJPEG。
+              this.errors = 0;
             } finally {
               videoFrame.close();
             }
           },
           error: () => {
-            this.markH264Broken();
+            this.handleDecodeError();
           },
         });
         this.decoder.configure({
@@ -152,7 +174,11 @@ export class VideoRenderer {
       this.waitingKeyframe = false;
     }
 
-    if (this.waitingKeyframe && !keyframe) return;
+    if (this.waitingKeyframe && !keyframe) {
+      // 关键帧在慢链路上被丢掉时，等 10 秒的周期 IDR 画面会一直停着。
+      this.requestKeyframe();
+      return;
+    }
     this.waitingKeyframe = false;
 
     try {
@@ -164,14 +190,33 @@ export class VideoRenderer {
         }),
       );
     } catch {
-      this.markH264Broken();
+      this.handleDecodeError();
     }
+  }
+
+  /**
+   * 解码器报错：多半只是丢了关键帧，重建解码器、请被控端补一个 IDR 再试。
+   * 只有连续 3 次失败（中间没有成功解出任何一帧）才认定这台机器的
+   * WebCodecs 解不了我们的码流，回退 MJPEG —— 否则一次偶发错误就会让
+   * 整场会话永久降成 MJPEG。
+   */
+  private handleDecodeError(): void {
+    this.closeDecoder();
+    this.waitingKeyframe = true;
+    this.errors += 1;
+    if (this.errors >= 3) {
+      this.markH264Broken();
+      return;
+    }
+    this.requestKeyframe();
   }
 
   private markH264Broken(): void {
     if (this.h264Broken) return;
     this.h264Broken = true;
-    this.reset();
+    this.closeDecoder();
+    this.pendingJpeg = null;
+    this.waitingKeyframe = true;
     this.onH264Unavailable?.();
   }
 }

@@ -22,8 +22,8 @@ enum class PicturePreset(val label: String, val maxWidth: Int, val fps: Int, val
     Fps("帧率优先", 1280, 60, 45),
     /** 0 = 不设上限，被控端只在桌面变化时出帧，实际跟着显示器刷新率走。 */
     Auto("自动帧率", 1280, 0, 65),
-    Quality("画质优先", 1920, 30, 80),
-    Balanced("平衡", 1920, 30, 65),
+    Quality("画质优先", 2560, 30, 80),
+    Balanced("平衡", 1920, 60, 65),
 }
 
 /** 界面外观：跟系统走，或固定浅色 / 深色（和桌面端双主题一致）。 */
@@ -86,9 +86,10 @@ class Prefs(context: Context) {
 
     fun streamOptions(): StreamOptions {
         val raw = sp.getString(KEY_OPTIONS, null) ?: return StreamOptions()
-        // 旧版本的默认/「平衡」是 1280/30/65：跟着新默认升到 1080p，
-        // 用户手选过的其它组合（例如 1280 + 60fps）保持原样。
-        if (raw == "1280,30,65,1") return StreamOptions()
+        migratedOptions(raw)?.let { migrated ->
+            saveStreamOptions(migrated)
+            return migrated
+        }
         return runCatching {
             val parts = raw.split(',')
             StreamOptions(
@@ -111,7 +112,24 @@ class Prefs(context: Context) {
                     if (options.preferH264) 1 else 0,
                 ).joinToString(","),
             )
+            .putInt(KEY_OPTIONS_VERSION, OPTIONS_VERSION)
             .apply()
+    }
+
+    /**
+     * v3 之前的默认/预设没有版本标记：按新默认迁移一次。
+     *
+     * `1280/30/65` 是旧默认与旧「平衡」，`1920/30/65` 是上一版的过渡默认，
+     * `1920/30/80` 是旧「画质优先」（新版升到 2K）。用户手选过的其它组合
+     * （例如 1280 + 60fps）保持原样。
+     */
+    private fun migratedOptions(raw: String): StreamOptions? {
+        if (sp.getInt(KEY_OPTIONS_VERSION, 0) >= OPTIONS_VERSION) return null
+        return when (raw) {
+            "1280,30,65,1", "1920,30,65,1" -> StreamOptions()
+            "1920,30,80,1" -> StreamOptions(maxWidth = 2560, fps = 30, quality = 80)
+            else -> null
+        }
     }
 
     /** 当前选项对应的预设；用户手动改过档位时返回 null。 */
@@ -242,6 +260,9 @@ class Prefs(context: Context) {
         private const val KEY_TOKEN = "token"
         private const val KEY_DEVICE_ID = "deviceId"
         private const val KEY_OPTIONS = "streamOptions"
+        private const val KEY_OPTIONS_VERSION = "streamOptionsVersion"
+        /** 偏好结构版本：v3 起默认帧率 30→60、「平衡」1080p60、「画质优先」2K。 */
+        private const val OPTIONS_VERSION = 3
         private const val KEY_TRACKPAD = "trackpad"
         private const val KEY_RECENTS = "recents"
         private const val KEY_LOCK_LANDSCAPE = "lockLandscape"

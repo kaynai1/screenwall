@@ -3,6 +3,7 @@ package com.screenwall.android.video
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.RectF
 
 /**
@@ -67,7 +68,7 @@ class MjpegDecoder {
         clear()
     }
 
-    fun draw(canvas: Canvas) {
+    fun draw(canvas: Canvas, paint: Paint? = null) {
         // 锁住整段绘制：解码线程切换缓冲时才不会把正在画的那块拿去写。
         synchronized(lock) {
             val bitmap = front ?: return
@@ -76,7 +77,7 @@ class MjpegDecoder {
                 bitmap,
                 null,
                 RectF(0f, 0f, canvas.width.toFloat(), canvas.height.toFloat()),
-                null,
+                paint,
             )
         }
     }

@@ -40,7 +40,14 @@ import {
   zeroPad,
   type PadFrame,
 } from "../input";
-import { CODEC_OPUS, CODEC_PCM16, MEDIA_AUDIO, MEDIA_VIDEO, DISPLAY_ALL } from "../protocol";
+import {
+  CODEC_H264,
+  CODEC_OPUS,
+  CODEC_PCM16,
+  MEDIA_AUDIO,
+  MEDIA_VIDEO,
+  DISPLAY_ALL,
+} from "../protocol";
 import {
   imageBlobToBase64,
   imageDataUrl,
@@ -211,22 +218,60 @@ function widthAbove(current: number, ceiling: number): number | null {
   return higher[0] ?? null;
 }
 
+/** 自动降档状态的初始值：用户手选的档位就是天花板。 */
+function autoFor(options: StreamOptions): AutoTune {
+  return {
+    baseQuality: options.quality,
+    baseWidth: options.maxWidth,
+    quality: options.quality,
+    width: options.maxWidth,
+    slow: 0,
+    fine: 0,
+    warmup: 2,
+    announced: false,
+  };
+}
+
 /**
- * 桌面浏览器默认按 1080p 出图；手机 / 平板的触屏设备保持 1280。
+ * H.264 不可用时的 MJPEG 回退参数。
  *
- * 被控端桌面普遍是 1080p 起步，1280 会在桌面浏览器里明显发软；手机上
- * 1080p 的 MJPEG 解码和流量都不划算，低一档更稳。链路不够时自动降档
- * 会继续往下调整。
+ * JPEG 每帧都比 H.264 大一个数量级，2K60 的 MJPEG 会把采集端和链路拖垮
+ * （尤其被控端只能用 CPU 编 JPEG 时），回退时压到 1080p30。
+ */
+function mjpegFallback(options: StreamOptions): StreamOptions {
+  return {
+    ...options,
+    preferH264: false,
+    maxWidth: Math.min(options.maxWidth, 1920),
+    fps: options.fps === 0 ? 30 : Math.min(options.fps, 30),
+  };
+}
+
+/**
+ * 桌面浏览器用鼠标操作，手机 / 平板是触屏。
+ *
+ * 默认画质与桌面端对齐：H.264（安全上下文里的 WebCodecs）给 2K60 / 1080p60，
+ * 被控端是 1080p 屏幕时仍按原分辨率出图，不会放大；1440p / 4K 屏幕则不用
+ * 先压到 1080p 再让浏览器放大，文字明显更锐利。链路不够时自动降档会先降
+ * 码率、再降分辨率。
+ *
+ * 非 HTTPS 的网页拿不到 WebCodecs，只能走 MJPEG：JPEG 每帧都大，60fps 的
+ * 编码/解码和流量都不划算，桌面按 1080p30、手机按 1280p30 起步。
  */
 const DESKTOP_POINTER =
   typeof window.matchMedia === "function" && window.matchMedia("(pointer: fine)").matches;
+/** WebCodecs 只在安全上下文提供；没有它就只能用 MJPEG。 */
+const H264_CAPABLE = typeof VideoDecoder !== "undefined";
 
 const DEFAULT_OPTIONS: StreamOptions = {
-  maxWidth: DESKTOP_POINTER ? 1920 : 1280,
-  fps: 30,
+  maxWidth: DESKTOP_POINTER ? (H264_CAPABLE ? 2560 : 1920) : H264_CAPABLE ? 1920 : 1280,
+  fps: H264_CAPABLE ? 60 : 30,
   quality: 65,
   preferH264: true,
 };
+
+/** 偏好结构版本：v3 起默认画质按链路能力分档（2K60 / 1080p30）。 */
+const OPTIONS_VERSION = 3;
 
 /** 被控端的显示器信息（与 `DisplayInfo` 对应）。 */
 type DisplayInfo = { index: number; w: number; h: number; primary: boolean; x?: number; y?: number };
@@ -260,7 +305,7 @@ function readOptions(): StreamOptions {
   try {
     const text = localStorage.getItem(OPTIONS_KEY);
     if (!text) return DEFAULT_OPTIONS;
-    const value = JSON.parse(text) as Partial<StreamOptions>;
+    const value = JSON.parse(text) as Partial<StreamOptions> & { v?: number };
     // 旧版本存过 75 之类的任意值，吸附到最近的档位，保证界面上有一项是选中的。
     const rawQuality = typeof value.quality === "number" ? value.quality : null;
     const quality = QUALITY_OPTIONS.reduce(
@@ -273,16 +318,19 @@ function readOptions(): StreamOptions {
     const maxWidth = RESOLUTIONS.some((item) => item.value === value.maxWidth)
       ? (value.maxWidth as number)
       : DEFAULT_OPTIONS.maxWidth;
-    // 旧版本的默认就是 1280/30/65：桌面浏览器上跟着新默认升到 1080p。
-    // 用户手选过的其他组合（例如 1280 + 60fps）保持不变。
+    const fps = FPS_OPTIONS.includes(value.fps as number)
+      ? (value.fps as number)
+      : DEFAULT_OPTIONS.fps;
+    // v3 之前的默认是 1280/30/65（后来短暂用过 1920/30/65）：没有版本标记的
+    // 老存档按新的默认画质走。用户手选过的其他组合（例如 1920 + 60fps）保持不变。
     const legacyDefault =
-      maxWidth === 1280 && (value.fps ?? 30) === 30 && quality === 65 && value.preferH264 !== false;
-    return {
-      maxWidth: legacyDefault && DESKTOP_POINTER ? 1920 : maxWidth,
-      fps: FPS_OPTIONS.includes(value.fps as number) ? (value.fps as number) : DEFAULT_OPTIONS.fps,
-      quality,
-      preferH264: value.preferH264 !== false,
-    };
+      (value.v ?? 0) < OPTIONS_VERSION &&
+      (maxWidth === 1280 || maxWidth === 1920) &&
+      fps === 30 &&
+      quality === 65 &&
+      value.preferH264 !== false;
+    if (legacyDefault) return DEFAULT_OPTIONS;
+    return { maxWidth, fps, quality, preferH264: value.preferH264 !== false };
   } catch {
     return DEFAULT_OPTIONS;
   }
@@ -303,7 +351,7 @@ function formatBytes(bytes: number): string {
 
 function saveOptions(options: StreamOptions): void {
   try {
-    localStorage.setItem(OPTIONS_KEY, JSON.stringify(options));
+    localStorage.setItem(OPTIONS_KEY, JSON.stringify({ ...options, v: OPTIONS_VERSION }));
   } catch {
     // 忽略。
   }
@@ -532,19 +580,10 @@ export default function ControlPage({
   );
 
   const resubscribe = useCallback(
-    (next: StreamOptions) => {
+    (next: StreamOptions, persist = true) => {
       // 用户手选的档位成为新的天花板，之前的自动降档作废。
-      autoRef.current = {
-        baseQuality: next.quality,
-        baseWidth: next.maxWidth,
-        quality: next.quality,
-        width: next.maxWidth,
-        slow: 0,
-        fine: 0,
-        warmup: 2,
-        announced: false,
-      };
-      applyStream(next, true);
+      autoRef.current = autoFor(next);
+      applyStream(next, persist);
     },
     [applyStream],
   );
@@ -596,8 +635,13 @@ export default function ControlPage({
     if (canvas) renderer.attach(canvas);
     renderer.onH264Unavailable = () => {
       notify("H.264 解码不可用，已切回 MJPEG");
-      const next = { ...optionsRef.current, preferH264: false };
-      resubscribe(next);
+      // 只影响本次会话，不写 localStorage：下次打开还会先试 H.264。
+      resubscribe(mjpegFallback(optionsRef.current), false);
+    };
+    // 解码器重建、或等关键帧超过一秒：请被控端补一个 IDR，别等 10 秒的周期关键帧。
+    renderer.onKeyframeNeeded = () => {
+      const id = subIdRef.current;
+      if (id) viewer.sendJson({ t: "video.keyframe", id });
     };
 
     const batcher = new InputBatcher((events) => {
@@ -802,8 +846,10 @@ export default function ControlPage({
                 setP2p(false);
                 setPhase("waiting");
                 setActual(null);
-                setOptions((current) => ({ ...current, preferH264: false }));
-                optionsRef.current = { ...optionsRef.current, preferH264: false };
+                const next = mjpegFallback(optionsRef.current);
+                setOptions(next);
+                optionsRef.current = next;
+                autoRef.current = autoFor(next);
                 notify("这台设备不支持 H.264 编码，已切回中转");
                 viewer.switchToRelay(device.id).catch((failure: unknown) => {
                   setPhase("error");
@@ -811,8 +857,8 @@ export default function ControlPage({
                 });
                 break;
               }
-              // H.264 编码器不可用：退回 MJPEG 再试一次。
-              resubscribe({ ...optionsRef.current, preferH264: false });
+              // H.264 编码器不可用：退回 MJPEG 再试一次（只影响本次会话）。
+              resubscribe(mjpegFallback(optionsRef.current), false);
               break;
             }
             notify(`${copy.title}：${copy.detail}`);
@@ -832,6 +878,17 @@ export default function ControlPage({
           if (age < minAgeRef.current) minAgeRef.current = age;
           else if (age - minAgeRef.current > maxDelayRef.current) {
             maxDelayRef.current = age - minAgeRef.current;
+          }
+          const previous = seqRef.current;
+          if (
+            frame.codec === CODEC_H264 &&
+            previous !== null &&
+            frame.seq !== ((previous + 1) >>> 0) &&
+            !viewer.usesP2p
+          ) {
+            // 序号中断说明中间的帧被丢弃了，P 帧的参考链断了，画面会花到
+            // 下一个 IDR。请被控端立刻补一个关键帧（内部限频一秒一次）。
+            renderer.requestKeyframe();
           }
           seqRef.current = frame.seq;
           receivedRef.current += 1;
