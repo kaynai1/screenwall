@@ -513,3 +513,14 @@
 | 控制页 | 建连 effect 以 `active` 门控，中转路径先 `getControlInfo()` 复用同设备会话，修复「控制→屏幕墙→同一设备不重连」；隐藏页停质量轮询/统计；H.264 直接画 `VideoFrame` 到可见画布（离屏仅 500ms 快照一次）；鼠标坐标用缓存 rect 在 rAF 换算；全屏工具条拖动 rAF 直写样式、松手才持久化 |
 | 保活页重渲染 | `App.tsx` 回调 `useCallback`、`common` `useMemo`，`WallPage` / `GroupPage` / `FilesPage` 调用处包 `memo`，`ControlPage` 导出 `memo`；toast 与页面切换不再带动隐藏页重渲染 |
 | 设置 / 审计 / 手柄 | 配对码倒计时按绝对到期时间锚定，仅活跃时每秒刷新；审计页进行中时钟仅活跃时运行，回到页面刷新数据；手柄诊断轮询 100ms→250ms 并按 JSON 快照去重 |
+
+## v0.2.27（2026-12-14）：画面质量与关于页部署命令
+
+| 项目 | 内容 |
+| --- | --- |
+| 关于页一键部署 | 设置 → 关于页「项目与帮助」下方新增「服务器一键部署」分区：给出 Linux 服务器一键部署命令（与官网同一条 `curl -fsSL -H 'Accept: application/vnd.github.raw' … deploy-server.sh \| bash`），带「复制命令」按钮，复制成功提示、2 秒复位；命令用 `overflow-wrap: anywhere` 防长 URL 溢出。仅桌面客户端（`ui/`）新增 |
+| 网页端默认画质 | 默认画质对齐桌面端：有 WebCodecs（安全上下文）时桌面 2K60、触屏 1080p60；仅 MJPEG 时桌面 1080p30、手机 1280p30；偏好加 `v:3` 版本标记，旧默认 1280/30 与过渡 1920/30 一次性迁移，手选组合保留 |
+| 安卓端默认画质 | `StreamOptions` 默认 60fps；「画质优先」1920/30/80→2560/30/80、「平衡」1920/30/65→1920/60/65；SharedPreferences 加 `streamOptionsVersion=3` 迁移旧默认与旧预设 |
+| H.264 容错 | 两端统一：连续 3 次解码失败（成功解出一帧即清零）才回退 MJPEG；否则重建解码器并请被控端补 IDR。安卓队列丢参考帧 / 等首帧时 `waitForIdr` 暂停解 P 帧，`video.keyframe` 限频 1 秒；网页端按 `frame.seq` 缺口检测请求关键帧（P2P 序号不连续不算） |
+| MJPEG 回退收敛 | 两端回退参数统一压到 ≤1080p30（`fps=0` 视为 30）并重置自动降档状态；网页端回退不写 localStorage，下次仍先试 H.264；安卓 MJPEG 绘制 Paint 开 `FILTER_BITMAP_FLAG|DITHER_FLAG|ANTI_ALIAS_FLAG` |
+| 网页 / 安卓码率自适应 | 两端加入 H.264 实时码率自适应 `video.bitrate`（1500 kbps 下限，恢复先升码率再升画质）；`video.ack` 按 `open.ok.videoAck` 门控；安卓 `hello` 声明实际能力、被控端音量滑块与静音（上一批，随本版一并发布） |

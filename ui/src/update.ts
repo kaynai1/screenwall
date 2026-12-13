@@ -30,7 +30,7 @@ export type UpdateProgress = {
 };
 
 /** 浏览器预览用的假版本号，与 Cargo / tauri 配置一致。 */
-const PREVIEW_VERSION = "0.2.26";
+const PREVIEW_VERSION = "0.2.27";
 
 /** 已经拿到的版本号；还没读过时为 null。 */
 let cachedVersionValue: string | null = null;
